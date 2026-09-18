@@ -133,6 +133,53 @@ void main() {
     });
   });
 
+  group('Replaces', () {
+    test('parses call-id and both tags', () {
+      final r = Replaces.parse('abc@host;to-tag=t1;from-tag=f1');
+      expect(r, isNotNull);
+      expect(r!.callId, 'abc@host');
+      expect(r.toTag, 't1');
+      expect(r.fromTag, 'f1');
+      expect(r.encode(), 'abc@host;to-tag=t1;from-tag=f1');
+    });
+
+    test('rejects values missing a tag', () {
+      expect(Replaces.parse('abc;to-tag=t1'), isNull);
+      expect(Replaces.parse(';to-tag=t1;from-tag=f1'), isNull);
+    });
+  });
+
+  group('parseReferTo', () {
+    test('returns a plain URI without embedded headers', () {
+      final t = parseReferTo('"Carol" <sip:carol@example.com;transport=udp>');
+      expect(t.uri, 'sip:carol@example.com;transport=udp');
+      expect(t.headers, isEmpty);
+    });
+
+    test('decodes an embedded Replaces header', () {
+      final t = parseReferTo(
+        '<sip:carol@example.com?Replaces=c1%40host%3Bto-tag%3Dt1%3Bfrom-tag%3Df1>',
+      );
+      expect(t.uri, 'sip:carol@example.com');
+      expect(t.headers['replaces'], 'c1@host;to-tag=t1;from-tag=f1');
+      expect(Replaces.parse(t.headers['replaces']!)?.toTag, 't1');
+    });
+
+    test('keeps malformed percent-encoding verbatim', () {
+      final t = parseReferTo('<sip:x@y?Replaces=bad%ZZ>');
+      expect(t.headers['replaces'], 'bad%ZZ');
+    });
+  });
+
+  group('compact forms', () {
+    test('expands b to Referred-By', () {
+      final m = SipMessage.parse(
+        'REFER sip:x SIP/2.0\r\nb: <sip:a@x>\r\nCSeq: 1 REFER\r\n\r\n',
+      );
+      expect(m.header('Referred-By'), '<sip:a@x>');
+    });
+  });
+
   group('extractUri', () {
     test('strips display name and angle brackets', () {
       expect(extractUri('"Alice" <sip:alice@x>;tag=q'), 'sip:alice@x');

@@ -36,14 +36,15 @@ class _CallPageState extends ConsumerState<CallPage>
   Duration _elapsed = Duration.zero;
   DateTime? _activeSince;
 
-  // UI-only toggles (Transfer / Record / Add-call have user-facing
-  // fallbacks since the UA doesn't yet implement REFER/conference).
+  // UI-only toggles (Record / Add-call have user-facing fallbacks since
+  // the UA doesn't implement recording/conference).
   bool _muted = false;
   bool _speaker = false;
   bool _showKeypad = false;
   bool _recording = false;
   bool _showStats = false;
   String _dtmfHistory = '';
+  TransferState _lastTransfer = TransferState.none;
 
   late final AnimationController _pulse = AnimationController(
     vsync: this,
@@ -80,6 +81,11 @@ class _CallPageState extends ConsumerState<CallPage>
 
   void _onUpdate(SipCall c) {
     setState(() => _call = c);
+    if (_lastTransfer == TransferState.pending &&
+        c.transfer == TransferState.failed) {
+      _toast('Transfer failed');
+    }
+    _lastTransfer = c.transfer;
     if (c.state == CallState.active && _activeSince == null) {
       _activeSince = DateTime.now();
       _startTicker();
@@ -137,11 +143,22 @@ class _CallPageState extends ConsumerState<CallPage>
   Future<void> _onTransfer() async {
     final req = await TransferSheet.show(context);
     if (req == null || !mounted) return;
-    _toast(
-      req.attended
-          ? 'Attended transfer to ${req.target} not yet implemented'
-          : 'Blind transfer to ${req.target} not yet implemented',
-    );
+    if (req.attended) {
+      final consult = await _ua.startAttendedTransfer(
+        widget.callId,
+        req.target,
+      );
+      if (consult == null) _toast('Could not start the consultation call');
+    } else if (!_ua.transfer(widget.callId, req.target)) {
+      _toast('Cannot transfer this call right now');
+    }
+  }
+
+  void _completeTransfer() {
+    final original = _call?.consultFor;
+    if (original == null || !_ua.attendedTransfer(original, widget.callId)) {
+      _toast('Cannot complete the transfer right now');
+    }
   }
 
   void _onAddCall() {
@@ -219,6 +236,8 @@ class _CallPageState extends ConsumerState<CallPage>
                       held: c.held,
                       elapsed: _elapsed,
                       pulse: _pulse,
+                      transfer: c.transfer,
+                      transferTarget: c.transferTarget,
                     ),
                     if (_dtmfHistory.isNotEmpty && state == CallState.active)
                       Padding(
@@ -275,17 +294,19 @@ class _CallPageState extends ConsumerState<CallPage>
         // Hide the bulky action grid behind the keypad — BP does the
         // same: when the keypad opens, the action row collapses.
         if (_showKeypad) return const SizedBox.shrink();
+        final consulting = c.consultFor != null;
         return ActiveCallActions(
           muted: _muted,
           held: c.held,
           speaker: _speaker,
           recording: _recording,
           statsVisible: _showStats,
+          consulting: consulting,
           onMute: _toggleMute,
           onHold: _toggleHold,
           onSpeaker: _toggleSpeaker,
           onKeypad: _toggleKeypad,
-          onTransfer: _onTransfer,
+          onTransfer: consulting ? _completeTransfer : _onTransfer,
           onRecord: _toggleRecording,
           onAddCall: _onAddCall,
           onToggleStats: _toggleStats,

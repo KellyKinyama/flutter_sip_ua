@@ -6,7 +6,7 @@ import '../status_chip.dart';
 
 /// Pulsing avatar + display name + remote-host subtitle, plus a status
 /// line beneath that morphs by [CallState]: "Calling…", "Incoming call",
-/// "On hold", call timer, or "Call ended".
+/// "On hold", call timer, transfer progress, or "Call ended".
 class CallPartyCard extends StatelessWidget {
   const CallPartyCard({
     super.key,
@@ -15,6 +15,8 @@ class CallPartyCard extends StatelessWidget {
     required this.held,
     required this.elapsed,
     required this.pulse,
+    this.transfer = TransferState.none,
+    this.transferTarget,
   });
 
   final String party;
@@ -22,17 +24,20 @@ class CallPartyCard extends StatelessWidget {
   final bool held;
   final Duration elapsed;
   final AnimationController pulse;
+  final TransferState transfer;
+  final String? transferTarget;
 
   bool get _isRinging =>
       state == CallState.incomingRinging || state == CallState.outgoingRinging;
 
-  String get _displayName {
-    var s = party;
+  static String _userPart(String uri) {
+    var s = uri;
     if (s.startsWith('sip:')) s = s.substring(4);
     final at = s.indexOf('@');
-    if (at > 0) return s.substring(0, at);
-    return s;
+    return at > 0 ? s.substring(0, at) : s;
   }
+
+  String get _displayName => _userPart(party);
 
   String get _subtitle {
     var s = party;
@@ -42,6 +47,12 @@ class CallPartyCard extends StatelessWidget {
   }
 
   String _stateLabel() {
+    if (transfer == TransferState.pending) {
+      return 'Transferring to ${_userPart(transferTarget ?? '')}…';
+    }
+    if (transfer == TransferState.completed && state == CallState.ended) {
+      return 'Transferred';
+    }
     if (state == CallState.active) {
       if (held) return 'On hold';
       return _formatDuration(elapsed);
