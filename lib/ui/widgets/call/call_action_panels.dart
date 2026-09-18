@@ -95,7 +95,8 @@ class OutgoingCallActions extends StatelessWidget {
 
 /// Active-call action set: a primary 3-button row (Mute / Keypad /
 /// Speaker), an extras strip (Hold / Transfer / Record / Add call /
-/// Stats), and a centred big red Hang up.
+/// Stats), and a centred big red Hang up. With [consulting] the Transfer
+/// button becomes "Complete" for finishing an attended transfer.
 class ActiveCallActions extends StatelessWidget {
   const ActiveCallActions({
     super.key,
@@ -104,6 +105,7 @@ class ActiveCallActions extends StatelessWidget {
     required this.speaker,
     required this.recording,
     required this.statsVisible,
+    this.consulting = false,
     required this.onMute,
     required this.onHold,
     required this.onSpeaker,
@@ -120,6 +122,7 @@ class ActiveCallActions extends StatelessWidget {
   final bool speaker;
   final bool recording;
   final bool statsVisible;
+  final bool consulting;
   final VoidCallback onMute;
   final VoidCallback onHold;
   final VoidCallback onSpeaker;
@@ -174,8 +177,9 @@ class ActiveCallActions extends StatelessWidget {
                   onTap: onHold,
                 ),
                 CallExtraButton(
-                  icon: Icons.phone_forwarded,
-                  label: 'Transfer',
+                  icon: consulting ? Icons.call_merge : Icons.phone_forwarded,
+                  label: consulting ? 'Complete' : 'Transfer',
+                  active: consulting,
                   onTap: onTransfer,
                 ),
                 CallExtraButton(

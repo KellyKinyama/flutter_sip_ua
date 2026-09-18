@@ -28,6 +28,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   static const double _wideBreakpoint = 900;
   bool _restoreScheduled = false;
   bool _streamRoutePushed = false;
+  final Set<String> _callRoutes = {};
 
   @override
   Widget build(BuildContext context) {
@@ -214,13 +215,15 @@ class _HomePageState extends ConsumerState<HomePage> {
         call.state != CallState.active) {
       return;
     }
-    if (ModalRoute.of(context)?.settings.name == 'call') return;
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        settings: const RouteSettings(name: 'call'),
-        builder: (_) => CallPage(callId: call.id),
-      ),
-    );
+    if (!_callRoutes.add(call.id)) return;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            settings: const RouteSettings(name: 'call'),
+            builder: (_) => CallPage(callId: call.id),
+          ),
+        )
+        .then((_) => _callRoutes.remove(call.id));
   }
 
   // ---------------------------------------------------------------------------

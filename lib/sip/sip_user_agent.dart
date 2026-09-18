@@ -15,6 +15,8 @@
 ///     re-INVITE refresh at half-interval (when refresher = uac),
 ///     hard-timeout BYE when refresher = uas and no refresh arrives,
 ///     422 Session Interval Too Small handling.
+///   * RFC 3515 REFER (blind + attended transfer, both directions) with
+///     RFC 3892 Referred-By and RFC 3891 INVITE-with-Replaces.
 library;
 
 import 'dart:async';
@@ -33,6 +35,11 @@ import 'transport.dart';
 import 'video/video_codec.dart';
 import 'video/video_session_platform.dart';
 
+const _allowedMethods =
+    'INVITE, ACK, CANCEL, BYE, MESSAGE, OPTIONS, NOTIFY, INFO, UPDATE, REFER';
+const _supported = 'timer, replaces';
+const _referTimeout = Duration(seconds: 90);
+
 /// User-visible registration state.
 enum RegistrationState { unregistered, registering, registered, failed }
 
@@ -44,6 +51,9 @@ enum CallState {
   active, // 200 OK / ACK exchanged
   ended, // BYE / CANCEL / failure
 }
+
+/// Progress of a REFER-based transfer involving this call.
+enum TransferState { none, pending, completed, failed }
 
 /// Snapshot of an in-flight or finished call exposed to the UI.
 class SipCall {
@@ -67,6 +77,19 @@ class SipCall {
   /// internal context held flag and is updated before [_emitCall] so the
   /// UI sees the change reactively.
   bool held = false;
+
+  TransferState transfer = TransferState.none;
+
+  /// URI the call is being transferred to while [transfer] is not `none`.
+  String? transferTarget;
+
+  /// Id of the earlier call this one takes over from: the referred dialog
+  /// when we act on a REFER, or the dialog named by an inbound Replaces.
+  String? replacesCallId;
+
+  /// Id of the held call this consultation call will complete a transfer
+  /// for (see [SipUserAgent.startAttendedTransfer]).
+  String? consultFor;
 }
 
 class SipAccount {
@@ -129,15 +152,18 @@ class SipUserAgent {
     AudioSink Function()? audioSinkFactory,
     String? publicMediaAddress,
     RtpPacketTap? rtpPacketTap,
+    SipTransport Function(Uri serverUri)? transportFactory,
   }) : _rng = rng ?? Random.secure(),
        _digest = DigestClient(),
        _audioSinkFactory = audioSinkFactory,
        _publicMediaAddress = publicMediaAddress,
-       _rtpPacketTap = rtpPacketTap;
+       _rtpPacketTap = rtpPacketTap,
+       _transportFactory = transportFactory ?? SipTransport.forUri;
 
   final Random _rng;
   final DigestClient _digest;
   final AudioSink Function()? _audioSinkFactory;
+  final SipTransport Function(Uri serverUri) _transportFactory;
   final _uuid = const Uuid();
 
   /// Optional override for the host advertised in `c=` / `o=` of every
@@ -207,7 +233,7 @@ class SipUserAgent {
   Future<void> start(SipAccount account) async {
     await stop();
     _account = account;
-    final transport = SipTransport.forUri(account.serverUri);
+    final transport = _transportFactory(account.serverUri);
     _transport = transport;
     _stateSub = transport.state.listen(_onTransportState);
     _msgSub = transport.messages.listen(_onMessage);
@@ -250,6 +276,22 @@ class SipUserAgent {
     bool withVideo = false,
     VideoEncoder? videoEncoder,
     VideoDecoder? videoDecoder,
+  }) => _startCall(
+    target,
+    withVideo: withVideo,
+    videoEncoder: videoEncoder,
+    videoDecoder: videoDecoder,
+  );
+
+  Future<SipCall?> _startCall(
+    String target, {
+    bool withVideo = false,
+    VideoEncoder? videoEncoder,
+    VideoDecoder? videoDecoder,
+    Map<String, String> inviteHeaders = const {},
+    _CallContext? referrer,
+    String? replacesCallId,
+    String? consultFor,
   }) async {
     final acc = _account;
     final tx = _transport;
@@ -304,9 +346,10 @@ class SipUserAgent {
     final extra = <String, String>{
       'Content-Type': 'application/sdp',
       // RFC 4028: advertise session timer support and propose interval.
-      'Supported': 'timer',
+      'Supported': _supported,
       'Session-Expires': '${acc.sessionExpires};refresher=uac',
       'Min-SE': '${acc.minSE}',
+      ...inviteHeaders,
     };
     final invite = _buildRequest(
       method: 'INVITE',
@@ -339,6 +382,10 @@ class SipUserAgent {
     );
     ctx.media = media;
     ctx.video = video;
+    ctx.inviteHeaders = inviteHeaders;
+    ctx.referrer = referrer;
+    ctx.call.replacesCallId = replacesCallId;
+    ctx.call.consultFor = consultFor;
     _calls[callId] = ctx;
     _emitCall(ctx.call);
     _send(invite);
@@ -379,6 +426,59 @@ class SipUserAgent {
 
   /// Whether [callId] is currently on hold.
   bool? isHeld(String callId) => _calls[callId]?.held;
+
+  /// Blind transfer: REFER the peer of [callId] to [target]. Progress is
+  /// reported through [SipCall.transfer]; the call is hung up once the
+  /// peer reports success.
+  bool transfer(String callId, String target) {
+    final ctx = _calls[callId];
+    final acc = _account;
+    if (ctx == null || acc == null || ctx.call.state != CallState.active) {
+      return false;
+    }
+    final uri = _normaliseTarget(target, acc.domain);
+    _sendRefer(ctx, '<$uri>', uri);
+    return true;
+  }
+
+  /// Attended transfer, step 1: hold [callId] and dial [target] as a
+  /// consultation call. Finish with [attendedTransfer], or hang up the
+  /// consultation call to abandon it.
+  Future<SipCall?> startAttendedTransfer(String callId, String target) async {
+    final ctx = _calls[callId];
+    if (ctx == null || ctx.call.state != CallState.active) return null;
+    if (!ctx.held) setHold(callId, true);
+    return _startCall(target, consultFor: callId);
+  }
+
+  /// Attended transfer, step 2: REFER the peer of [callId] to the peer of
+  /// [consultCallId] with a Replaces header so the two get bridged. Both
+  /// calls are hung up once the peer reports success.
+  bool attendedTransfer(String callId, String consultCallId) {
+    final ctx = _calls[callId];
+    final consult = _calls[consultCallId];
+    final remoteTag = consult?.remoteTag;
+    if (ctx == null ||
+        consult == null ||
+        remoteTag == null ||
+        ctx.call.state != CallState.active ||
+        consult.call.state != CallState.active) {
+      return false;
+    }
+    final replaces = Replaces(
+      callId: consultCallId,
+      toTag: remoteTag,
+      fromTag: consult.localTag,
+    );
+    final uri = consult.call.remoteParty;
+    ctx.consultCallId = consultCallId;
+    _sendRefer(
+      ctx,
+      '<$uri?Replaces=${Uri.encodeComponent(replaces.encode())}>',
+      uri,
+    );
+    return true;
+  }
 
   void hangup(String callId) {
     final ctx = _calls[callId];
@@ -653,6 +753,7 @@ class SipUserAgent {
         if (code != 100) {
           ctx.call.state = CallState.outgoingRinging;
           _emitCall(ctx.call);
+          _notifyReferrer(ctx, code, msg.reasonPhrase ?? '');
         }
       } else if (code >= 200 && code < 300) {
         ctx.remoteContact = _firstContactUri(msg) ?? ctx.remoteContact;
@@ -667,6 +768,7 @@ class SipUserAgent {
         ctx.call.state = CallState.active;
         _emitCall(ctx.call);
         if (!wasRefresh) {
+          _notifyReferrer(ctx, code, msg.reasonPhrase ?? 'OK');
           _armSessionTimers(ctx);
           // Start mic + RTP from the peer's answer SDP.
           final answer = parseSdp(msg.body);
@@ -699,10 +801,13 @@ class SipUserAgent {
         // Session Interval Too Small — bump Min-SE and resend INVITE.
         _retryInviteWith422(ctx, msg);
       } else {
+        _notifyReferrer(ctx, code, msg.reasonPhrase ?? '');
         _markEnded(ctx);
       }
     } else if (cseqMethod == 'BYE' || cseqMethod == 'CANCEL') {
       _markEnded(ctx);
+    } else if (cseqMethod == 'REFER' && code >= 300) {
+      _finishTransfer(ctx, TransferState.failed);
     }
   }
 
@@ -767,12 +872,24 @@ class SipUserAgent {
           ),
         );
         return;
+      case 'REFER':
+        _onInboundRefer(msg);
+        return;
       case 'NOTIFY':
+        _onNotify(msg);
+        return;
       case 'INFO':
         _send(_buildResponseFor(msg, 200, 'OK'));
         return;
       default:
-        _send(_buildResponseFor(msg, 405, 'Method Not Allowed'));
+        _send(
+          _buildResponseFor(
+            msg,
+            405,
+            'Method Not Allowed',
+            extra: {'Allow': _allowedMethods},
+          ),
+        );
     }
   }
 
@@ -827,6 +944,16 @@ class SipUserAgent {
     }
     if (existing != null) return;
 
+    final replacesHdr = msg.header('Replaces');
+    _CallContext? replaced;
+    if (replacesHdr != null) {
+      replaced = _findReplacedDialog(replacesHdr);
+      if (replaced == null || replaced.call.state != CallState.active) {
+        _send(_buildResponseFor(msg, 481, 'Call/Transaction Does Not Exist'));
+        return;
+      }
+    }
+
     _send(_buildResponseFor(msg, 100, 'Trying'));
     final localTag = _shortTag();
 
@@ -853,8 +980,9 @@ class SipUserAgent {
       }
     }
 
-    final ringing = _buildResponseFor(msg, 180, 'Ringing', addToTag: localTag);
-    _send(ringing);
+    if (replaced == null) {
+      _send(_buildResponseFor(msg, 180, 'Ringing', addToTag: localTag));
+    }
 
     final from = extractUri(msg.header('From') ?? '');
     final ctx = _CallContext(
@@ -879,7 +1007,187 @@ class SipUserAgent {
     final rrUas = msg.headersAll('Record-Route');
     if (rrUas.isNotEmpty) ctx.routeSet = rrUas.map(extractUri).toList();
     _calls[callId] = ctx;
+    if (replaced != null) ctx.call.replacesCallId = replaced.call.id;
     _emitCall(ctx.call);
+    if (replaced != null) _answerReplacing(ctx, replaced);
+  }
+
+  // ===========================================================================
+  // REFER (RFC 3515) / Replaces (RFC 3891)
+  // ===========================================================================
+
+  void _sendRefer(_CallContext ctx, String referTo, String target) {
+    final acc = _account;
+    if (acc == null) return;
+    final remote = ctx.remoteContact ?? ctx.call.remoteParty;
+    final refer = _buildRequest(
+      method: 'REFER',
+      requestUri: remote,
+      callId: ctx.call.id,
+      fromTag: ctx.localTag,
+      cseq: _nextCseq(),
+      branch: _branch(),
+      target: remote,
+      account: acc,
+      toTag: ctx.remoteTag,
+      toDialogUri: ctx.call.remoteParty,
+      routeSet: ctx.routeSet,
+      extra: {'Refer-To': referTo, 'Referred-By': '<${acc.aor}>'},
+    );
+    ctx.call.transfer = TransferState.pending;
+    ctx.call.transferTarget = target;
+    _armReferTimer(ctx);
+    _emitCall(ctx.call);
+    _send(refer);
+  }
+
+  void _armReferTimer(_CallContext ctx) {
+    ctx.referTimer?.cancel();
+    ctx.referTimer = Timer(
+      _referTimeout,
+      () => _finishTransfer(ctx, TransferState.failed),
+    );
+  }
+
+  void _finishTransfer(_CallContext ctx, TransferState result) {
+    if (ctx.call.transfer != TransferState.pending) return;
+    ctx.referTimer?.cancel();
+    ctx.referTimer = null;
+    final consultId = ctx.consultCallId;
+    ctx.consultCallId = null;
+    ctx.call.transfer = result;
+    _emitCall(ctx.call);
+    if (result != TransferState.completed) return;
+    hangup(ctx.call.id);
+    if (consultId != null) hangup(consultId);
+  }
+
+  void _onNotify(SipMessage msg) {
+    final event = (msg.header('Event') ?? '').trim().toLowerCase();
+    if (event != 'refer' && !event.startsWith('refer;')) {
+      _send(_buildResponseFor(msg, 200, 'OK'));
+      return;
+    }
+    final ctx = _calls[msg.callId];
+    if (ctx == null) {
+      _send(_buildResponseFor(msg, 481, 'Call/Transaction Does Not Exist'));
+      return;
+    }
+    _send(_buildResponseFor(msg, 200, 'OK', addToTag: ctx.localTag));
+    final status = _sipfragStatus(msg.body);
+    final subState = (msg.header('Subscription-State') ?? '').trim();
+    if (status != null && status >= 200 && status < 300) {
+      _finishTransfer(ctx, TransferState.completed);
+    } else if ((status != null && status >= 300) ||
+        subState.toLowerCase().startsWith('terminated')) {
+      _finishTransfer(ctx, TransferState.failed);
+    } else if (ctx.call.transfer == TransferState.pending) {
+      _armReferTimer(ctx);
+    }
+  }
+
+  int? _sipfragStatus(String body) {
+    final m = RegExp(r'^SIP/2\.0\s+(\d{3})').firstMatch(body.trim());
+    return m == null ? null : int.tryParse(m.group(1)!);
+  }
+
+  Future<void> _onInboundRefer(SipMessage msg) async {
+    final ctx = _calls[msg.callId];
+    if (ctx == null || ctx.call.state != CallState.active) {
+      _send(_buildResponseFor(msg, 481, 'Call/Transaction Does Not Exist'));
+      return;
+    }
+    final referTo = msg.header('Refer-To');
+    if (referTo == null) {
+      _send(_buildResponseFor(msg, 400, 'Bad Request', addToTag: ctx.localTag));
+      return;
+    }
+    final target = parseReferTo(referTo);
+    _send(_buildResponseFor(msg, 202, 'Accepted', addToTag: ctx.localTag));
+    ctx.call.transfer = TransferState.pending;
+    ctx.call.transferTarget = target.uri;
+    _emitCall(ctx.call);
+    _sendReferNotify(ctx, 100, 'Trying', terminated: false);
+
+    final call = await _startCall(
+      target.uri,
+      inviteHeaders: {
+        'Referred-By': ?msg.header('Referred-By'),
+        'Replaces': ?target.headers['replaces'],
+      },
+      referrer: ctx,
+      replacesCallId: ctx.call.id,
+    );
+    if (call == null && _calls[msg.callId] == ctx) {
+      ctx.call.transfer = TransferState.failed;
+      _emitCall(ctx.call);
+      _sendReferNotify(ctx, 503, 'Service Unavailable', terminated: true);
+    }
+  }
+
+  void _notifyReferrer(_CallContext ctx, int code, String reason) {
+    final referrer = ctx.referrer;
+    if (referrer == null) return;
+    final isFinal = code >= 200;
+    if (isFinal) ctx.referrer = null;
+    if (_calls[referrer.call.id] != referrer) return;
+    if (isFinal) {
+      referrer.call.transfer = code < 300
+          ? TransferState.completed
+          : TransferState.failed;
+      _emitCall(referrer.call);
+    }
+    _sendReferNotify(referrer, code, reason, terminated: isFinal);
+  }
+
+  void _sendReferNotify(
+    _CallContext ctx,
+    int code,
+    String reason, {
+    required bool terminated,
+  }) {
+    final acc = _account;
+    if (acc == null) return;
+    final remote = ctx.remoteContact ?? ctx.call.remoteParty;
+    _send(
+      _buildRequest(
+        method: 'NOTIFY',
+        requestUri: remote,
+        callId: ctx.call.id,
+        fromTag: ctx.localTag,
+        cseq: _nextCseq(),
+        branch: _branch(),
+        target: remote,
+        account: acc,
+        toTag: ctx.remoteTag,
+        toDialogUri: ctx.call.remoteParty,
+        routeSet: ctx.routeSet,
+        extra: {
+          'Event': 'refer',
+          'Subscription-State': terminated
+              ? 'terminated;reason=noresource'
+              : 'active;expires=60',
+          'Content-Type': 'message/sipfrag;version=2.0',
+        },
+        body: 'SIP/2.0 $code $reason\r\n',
+      ),
+    );
+  }
+
+  _CallContext? _findReplacedDialog(String header) {
+    final r = Replaces.parse(header);
+    if (r == null) return null;
+    final ctx = _calls[r.callId];
+    if (ctx == null || ctx.localTag != r.toTag || ctx.remoteTag != r.fromTag) {
+      return null;
+    }
+    return ctx;
+  }
+
+  Future<void> _answerReplacing(_CallContext ctx, _CallContext replaced) async {
+    await answer(ctx.call.id);
+    if (ctx.call.state != CallState.active) return;
+    if (_calls[replaced.call.id] == replaced) hangup(replaced.call.id);
   }
 
   // ===========================================================================
@@ -954,7 +1262,7 @@ class SipUserAgent {
     final target = ctx.remoteContact ?? ctx.call.remoteParty;
     final extra = <String, String>{
       'Content-Type': 'application/sdp',
-      'Supported': 'timer',
+      'Supported': _supported,
       'Session-Expires':
           '${ctx.negotiatedSE ?? acc.sessionExpires};refresher=uac',
       'Min-SE': '${ctx.minSE ?? acc.minSE}',
@@ -991,7 +1299,7 @@ class SipUserAgent {
     final extra = <String, String>{
       'Content-Type': 'application/sdp',
       if (ctx.negotiatedSE != null) ...{
-        'Supported': 'timer',
+        'Supported': _supported,
         'Session-Expires':
             '${ctx.negotiatedSE};refresher=${ctx.refresher ?? 'uac'}',
         'Min-SE': '${ctx.minSE ?? acc.minSE}',
@@ -1036,9 +1344,10 @@ class SipUserAgent {
     final newBranch = _branch();
     final extra = <String, String>{
       'Content-Type': 'application/sdp',
-      'Supported': 'timer',
+      'Supported': _supported,
       'Session-Expires': '$newSE;refresher=uac',
       'Min-SE': '$newMin',
+      ...ctx.inviteHeaders,
     };
     final invite = _buildRequest(
       method: 'INVITE',
@@ -1091,9 +1400,8 @@ class SipUserAgent {
       account: acc,
       extra: {
         'Expires': '$expires',
-        'Allow':
-            'INVITE, ACK, CANCEL, BYE, MESSAGE, OPTIONS, NOTIFY, INFO, UPDATE',
-        'Supported': 'timer, replaces',
+        'Allow': _allowedMethods,
+        'Supported': _supported,
       },
     );
     final challenge = _pendingChallenge;
@@ -1222,6 +1530,7 @@ class SipUserAgent {
         '<sip:${account.username}@$localHost;transport=$scheme>',
       ),
       const MapEntry('User-Agent', 'flutter_sip_ua/1.0 (pure-dart)'),
+      if (method == 'INVITE') const MapEntry('Allow', _allowedMethods),
     ];
     for (final r in routeHeaders) {
       headers.add(MapEntry('Route', '<$r>'));
@@ -1274,6 +1583,9 @@ class SipUserAgent {
       );
     }
     headers.add(const MapEntry('User-Agent', 'flutter_sip_ua/1.0'));
+    if (code >= 200 && code < 300) {
+      headers.add(const MapEntry('Allow', _allowedMethods));
+    }
     if (extra != null) {
       extra.forEach((k, v) => headers.add(MapEntry(k, v)));
     }
@@ -1366,10 +1678,11 @@ class SipUserAgent {
     );
     final extra = <String, String>{
       'Content-Type': 'application/sdp',
-      'Supported': 'timer',
+      'Supported': _supported,
       'Session-Expires':
           '${ctx.proposedSE ?? acc.sessionExpires};refresher=uac',
       'Min-SE': '${ctx.minSE ?? acc.minSE}',
+      ...ctx.inviteHeaders,
       code == 401 ? 'Authorization' : 'Proxy-Authorization': 'Digest $auth',
     };
     final invite = _buildRequest(
@@ -1415,7 +1728,13 @@ class SipUserAgent {
     return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   }
 
-  int _nextCseq() => DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
+  int _lastCseq = 0;
+
+  int _nextCseq() {
+    final now = DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
+    _lastCseq = now > _lastCseq ? now : _lastCseq + 1;
+    return _lastCseq;
+  }
 
   String _buildOfferSdp(SipAccount acc) {
     // Backwards-compatible offer used when no MediaSession is bound
@@ -1581,6 +1900,7 @@ class SipUserAgent {
   }
 
   void _markEnded(_CallContext ctx) {
+    _notifyReferrer(ctx, 487, 'Request Terminated');
     ctx.cancelTimers();
     final media = ctx.media;
     ctx.media = null;
@@ -1661,6 +1981,11 @@ class _CallContext {
   /// optimistically, while the re-INVITE is in flight).
   bool held = false;
 
+  Map<String, String> inviteHeaders = const {};
+  _CallContext? referrer;
+  Timer? referTimer;
+  String? consultCallId;
+
   /// Codec we agreed to use after the initial offer/answer. Used when a
   /// peer-initiated re-INVITE arrives so we re-emit an answer that's a
   /// strict intersection (RFC 3264 §8) instead of a fresh full menu.
@@ -1683,6 +2008,8 @@ class _CallContext {
     refreshTimer = null;
     expiryTimer?.cancel();
     expiryTimer = null;
+    referTimer?.cancel();
+    referTimer = null;
   }
 }
 

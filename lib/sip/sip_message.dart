@@ -262,6 +262,8 @@ const _compactForms = <String, String>{
   // RFC 3265
   'o': 'Event',
   'u': 'Allow-Events',
+  // RFC 3892
+  'b': 'Referred-By',
 };
 
 /// Returns the URI from a name-addr or addr-spec header value (From, To,
@@ -276,4 +278,58 @@ String extractUri(String headerValue) {
   }
   final semi = v.indexOf(';');
   return semi < 0 ? v : v.substring(0, semi);
+}
+
+/// RFC 3891 Replaces header value.
+class Replaces {
+  const Replaces({
+    required this.callId,
+    required this.toTag,
+    required this.fromTag,
+  });
+
+  final String callId;
+  final String toTag;
+  final String fromTag;
+
+  static Replaces? parse(String value) {
+    final callId = value.split(';').first.trim();
+    final toTag = _paramOf(value, 'to-tag');
+    final fromTag = _paramOf(value, 'from-tag');
+    if (callId.isEmpty || toTag == null || fromTag == null) return null;
+    return Replaces(callId: callId, toTag: toTag, fromTag: fromTag);
+  }
+
+  String encode() => '$callId;to-tag=$toTag;from-tag=$fromTag';
+}
+
+/// RFC 3515 Refer-To target: the URI plus any headers embedded after `?`
+/// (keys lower-cased, values percent-decoded).
+class ReferTarget {
+  const ReferTarget({required this.uri, this.headers = const {}});
+
+  final String uri;
+  final Map<String, String> headers;
+}
+
+ReferTarget parseReferTo(String headerValue) {
+  final full = extractUri(headerValue);
+  final q = full.indexOf('?');
+  if (q < 0) return ReferTarget(uri: full);
+  final headers = <String, String>{};
+  for (final part in full.substring(q + 1).split('&')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    headers[_percentDecode(part.substring(0, eq)).toLowerCase()] =
+        _percentDecode(part.substring(eq + 1));
+  }
+  return ReferTarget(uri: full.substring(0, q), headers: headers);
+}
+
+String _percentDecode(String s) {
+  try {
+    return Uri.decodeComponent(s);
+  } on ArgumentError {
+    return s;
+  }
 }

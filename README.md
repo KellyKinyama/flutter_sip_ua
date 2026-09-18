@@ -9,7 +9,7 @@ with a Riverpod-driven state layer and a modular widget tree.
 ## Features
 
 - Pure-Dart SIP signalling stack (`lib/sip/`) — registration, calls, MESSAGE,
-  digest auth, SDP, RTP/RTCP helpers.
+  REFER (blind + attended transfer), digest auth, SDP, RTP/RTCP helpers.
 - Pure-Dart media path — G.711 codec, RTP packetizer, jitter buffer. No
   `flutter_webrtc`, no libwebrtc binary.
 - Multiple transports out of the box: **WS/WSS**, **UDP**, and optional
@@ -59,8 +59,9 @@ inherited from JsSIP. `flutter_sip_ua` ships:
 
 ### Current state vs. roadmap
 
-Today: G.711 audio, RTP/RTCP, jitter buffer, SIP REGISTER / INVITE / MESSAGE,
-RFC 2617 digest, WS/WSS/UDP, optional QUIC datagrams.
+Today: G.711 audio, RTP/RTCP, jitter buffer, SIP REGISTER / INVITE / MESSAGE /
+REFER (RFC 3515 blind + attended transfer, RFC 3891 Replaces), RFC 2617 digest,
+WS/WSS/UDP, optional QUIC datagrams.
 
 Planned (pure-Dart parity with `dart-webrtc`): ICE / STUN / TURN, DTLS-SRTP,
 Opus, video codecs (VP8 / H.264), data channels, AEC / AGC.
