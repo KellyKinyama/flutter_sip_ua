@@ -23,6 +23,7 @@ import 'dart:typed_data';
 import '../audio/rtcp.dart';
 import '../audio/rtp.dart';
 import '../audio/rtp_stats.dart';
+import '../audio/udp_send_queue.dart';
 import 'video_codec.dart';
 import 'video_types.dart';
 import 'vp8_rtp.dart';
@@ -55,6 +56,11 @@ class VideoSession {
 
   RawDatagramSocket? _socket;
   RawDatagramSocket? _rtcpSocket;
+
+  // The RTP packets of one frame go out back to back; queue the ones the
+  // socket can't take yet instead of losing them (see [UdpSendQueue]).
+  UdpSendQueue? _rtpOut;
+  UdpSendQueue? _rtcpOut;
   StreamSubscription<RawSocketEvent>? _socketSub;
   StreamSubscription<RawSocketEvent>? _rtcpSub;
   InternetAddress? _remoteAddr;
@@ -115,6 +121,8 @@ class VideoSession {
 
     _socket = rtp;
     _rtcpSocket = rtcp;
+    _rtpOut = UdpSendQueue(rtp, maxQueued: 200);
+    _rtcpOut = UdpSendQueue(rtcp);
     _socketSub = _socket!.listen(_onSocketEvent);
     _rtcpSub = _rtcpSocket!.listen(_onRtcpEvent);
     return _socket!.port;
@@ -165,10 +173,14 @@ class VideoSession {
     } catch (_) {}
     await _rtcpSub?.cancel();
     _rtcpSub = null;
+    _rtcpOut?.clear();
+    _rtcpOut = null;
     _rtcpSocket?.close();
     _rtcpSocket = null;
     await _socketSub?.cancel();
     _socketSub = null;
+    _rtpOut?.clear();
+    _rtpOut = null;
     _socket?.close();
     _socket = null;
     _remote = null;
@@ -224,7 +236,7 @@ class VideoSession {
         _rtpTimestamp & 0xFFFFFFFF,
         marker: f.marker,
       );
-      socket.send(pkt, addr, remote.port);
+      _rtpOut!.send(pkt, addr, remote.port);
       stats.onSent(f.payload.length, _rtpTimestamp & 0xFFFFFFFF);
     }
   }
@@ -234,6 +246,10 @@ class VideoSession {
   // -------------------------------------------------------------------------
 
   void _onSocketEvent(RawSocketEvent ev) {
+    if (ev == RawSocketEvent.write) {
+      _rtpOut?.flush();
+      return;
+    }
     if (ev != RawSocketEvent.read) return;
     final s = _socket;
     if (s == null) return;
@@ -284,6 +300,10 @@ class VideoSession {
   }
 
   void _onRtcpEvent(RawSocketEvent ev) {
+    if (ev == RawSocketEvent.write) {
+      _rtcpOut?.flush();
+      return;
+    }
     if (ev != RawSocketEvent.read) return;
     final s = _rtcpSocket;
     if (s == null) return;
@@ -353,7 +373,7 @@ class VideoSession {
     final compound = Uint8List(head.length + sdes.length)
       ..setRange(0, head.length, head)
       ..setRange(head.length, head.length + sdes.length, sdes);
-    rtcp.send(compound, addr, _remoteRtcpPort);
+    _rtcpOut!.send(compound, addr, _remoteRtcpPort);
   }
 
   void _sendRtcpBye() {
@@ -363,6 +383,6 @@ class VideoSession {
     if (rtcp == null || addr == null || state == null) return;
     if (_remoteRtcpPort == 0) return;
     final bye = GoodBye(sources: [state.ssrc]).toBytes();
-    rtcp.send(bye, addr, _remoteRtcpPort);
+    _rtcpOut!.send(bye, addr, _remoteRtcpPort);
   }
 }

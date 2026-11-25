@@ -28,6 +28,7 @@ import 'rtcp.dart';
 import 'rtp.dart';
 import 'rtp_stats.dart';
 import 'rtp_types.dart';
+import 'udp_send_queue.dart';
 
 export 'rtp_types.dart';
 
@@ -68,6 +69,11 @@ class MediaSession {
 
   RawDatagramSocket? _socket;
   RawDatagramSocket? _rtcpSocket;
+
+  // Back-to-back sends (several frames per mic chunk, DTMF end packets)
+  // are queued instead of lost; see [UdpSendQueue].
+  UdpSendQueue? _rtpOut;
+  UdpSendQueue? _rtcpOut;
   StreamSubscription<RawSocketEvent>? _rtcpSub;
   InternetAddress? _remoteAddr;
   InternetAddress? _remoteRtcpAddr;
@@ -181,6 +187,8 @@ class MediaSession {
 
     _socket = rtp;
     _rtcpSocket = rtcp;
+    _rtpOut = UdpSendQueue(rtp);
+    _rtcpOut = UdpSendQueue(rtcp);
     _socketSub = _socket!.listen(_onSocketEvent);
     _rtcpSub = _rtcpSocket!.listen(_onRtcpEvent);
     return _socket!.port;
@@ -324,11 +332,15 @@ class MediaSession {
 
     await _rtcpSub?.cancel();
     _rtcpSub = null;
+    _rtcpOut?.clear();
+    _rtcpOut = null;
     _rtcpSocket?.close();
     _rtcpSocket = null;
 
     await _socketSub?.cancel();
     _socketSub = null;
+    _rtpOut?.clear();
+    _rtpOut = null;
     _socket?.close();
     _socket = null;
     _remoteAddr = null;
@@ -378,7 +390,7 @@ class MediaSession {
       _rtpTimestamp & 0xFFFFFFFF,
       marker: _markNextPacket,
     );
-    socket.send(pkt, addr, remote.port);
+    _rtpOut!.send(pkt, addr, remote.port);
     _maybeTapOutbound(state, payload.length, marker: _markNextPacket);
     _markNextPacket = false;
     stats.onSent(payload.length, _rtpTimestamp & 0xFFFFFFFF);
@@ -390,6 +402,10 @@ class MediaSession {
   // ---------------------------------------------------------------------------
 
   void _onSocketEvent(RawSocketEvent ev) {
+    if (ev == RawSocketEvent.write) {
+      _rtpOut?.flush();
+      return;
+    }
     if (ev != RawSocketEvent.read) return;
     final s = _socket;
     if (s == null) return;
@@ -476,6 +492,10 @@ class MediaSession {
   int get _remoteRtcpPort => _remote?.rtcpPort ?? 0;
 
   void _onRtcpEvent(RawSocketEvent ev) {
+    if (ev == RawSocketEvent.write) {
+      _rtcpOut?.flush();
+      return;
+    }
     if (ev != RawSocketEvent.read) return;
     final s = _rtcpSocket;
     if (s == null) return;
@@ -544,7 +564,7 @@ class MediaSession {
     final compound = Uint8List(head.length + sdes.length)
       ..setRange(0, head.length, head)
       ..setRange(head.length, head.length + sdes.length, sdes);
-    rtcp.send(compound, addr, _remoteRtcpPort);
+    _rtcpOut!.send(compound, addr, _remoteRtcpPort);
     _maybeTapRtcpOutbound(
       compound.length,
       sender: stats.sentPackets > 0,
@@ -559,7 +579,7 @@ class MediaSession {
     if (rtcp == null || addr == null || state == null) return;
     if (_remoteRtcpPort == 0) return;
     final bye = GoodBye(sources: [state.ssrc]).toBytes();
-    rtcp.send(bye, addr, _remoteRtcpPort);
+    _rtcpOut!.send(bye, addr, _remoteRtcpPort);
   }
 
   // ---------------------------------------------------------------------------
@@ -612,7 +632,7 @@ class MediaSession {
         durationSamples: samples,
       );
       final pkt = makeRtpPacket(dtmfState, payload, startTs, marker: marker);
-      socket.send(pkt, addr, remote.port);
+      _rtpOut!.send(pkt, addr, remote.port);
       // The payload type doesn't carry octet-counted audio, so don't
       // advance the audio RTP timestamp here.
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -627,7 +647,7 @@ class MediaSession {
     );
     for (var i = 0; i < 3; i++) {
       final pkt = makeRtpPacket(dtmfState, endPayload, startTs);
-      socket.send(pkt, addr, remote.port);
+      _rtpOut!.send(pkt, addr, remote.port);
     }
 
     // Sync the audio sequence forward past the DTMF packets.
