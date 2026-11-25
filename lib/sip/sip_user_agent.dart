@@ -220,8 +220,6 @@ class SipUserAgent {
     _registerTimer = null;
     _keepAliveTimer?.cancel();
     _keepAliveTimer = null;
-    for (final r in _retransmits.values) r.cancel();
-    _retransmits.clear();
     for (final ctx in _calls.values.toList()) {
       ctx.cancelTimers();
     }
@@ -232,6 +230,10 @@ class SipUserAgent {
         _register(expires: 0);
       } catch (_) {}
     }
+    // Cancel after the final un-REGISTER: _send arms a retransmitter for
+    // it, which must not fire once the transport below is closed.
+    for (final r in _retransmits.values) r.cancel();
+    _retransmits.clear();
     await _msgSub?.cancel();
     await _stateSub?.cancel();
     await _transport?.close();
@@ -387,6 +389,9 @@ class SipUserAgent {
     if (acc == null) return;
 
     if (ctx.call.state == CallState.outgoingRinging) {
+      // RFC 3261 §9.1: To (no tag), From, Call-ID, CSeq number and the
+      // top Via branch must equal the INVITE being cancelled. A To-tag
+      // learnt from a provisional must not be copied in.
       final cancel = _buildRequest(
         method: 'CANCEL',
         requestUri: ctx.call.remoteParty,
@@ -396,7 +401,6 @@ class SipUserAgent {
         branch: ctx.branch,
         target: ctx.call.remoteParty,
         account: acc,
-        toTag: ctx.remoteTag,
       );
       cancel.setHeader('CSeq', '${ctx.cseq} CANCEL');
       _send(cancel);
@@ -1739,7 +1743,13 @@ class _Retransmitter {
   void _arm(int ms) {
     _intervalMs = ms;
     _retransmitTimer = Timer(Duration(milliseconds: ms), () {
-      sender(raw);
+      try {
+        sender(raw);
+      } catch (_) {
+        // Transport gone (closed or failed): stop retransmitting.
+        cancel();
+        return;
+      }
       final next = _intervalMs * 2;
       _arm(isInvite ? next : next.clamp(0, _t2Ms));
     });
