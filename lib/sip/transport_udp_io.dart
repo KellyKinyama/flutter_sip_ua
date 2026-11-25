@@ -4,6 +4,7 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -118,6 +119,7 @@ class SipUdpTransport implements SipTransport {
   Future<void> close() async {
     await _sub?.cancel();
     _sub = null;
+    _sendQueue.clear();
     _socket?.close();
     _socket = null;
     _remoteAddr = null;
@@ -133,10 +135,34 @@ class SipUdpTransport implements SipTransport {
     final s = _socket;
     final r = _remoteAddr;
     if (s == null || r == null) throw StateError('transport not connected');
-    s.send(utf8.encode(raw), r, remotePort);
+    _sendQueue.add(utf8.encode(raw));
+    if (_sendQueue.length == 1) _flushSendQueue();
+  }
+
+  // RawDatagramSocket.send returns 0 when the socket can't take the
+  // datagram yet, which on Windows is common for back-to-back sends
+  // (e.g. 200 to a CANCEL then 487 to the INVITE). Such datagrams wait
+  // here, in order, until the socket reports it is writable again.
+  final Queue<List<int>> _sendQueue = Queue<List<int>>();
+
+  void _flushSendQueue() {
+    final s = _socket;
+    final r = _remoteAddr;
+    if (s == null || r == null) return;
+    while (_sendQueue.isNotEmpty) {
+      if (s.send(_sendQueue.first, r, remotePort) == 0) {
+        s.writeEventsEnabled = true;
+        return;
+      }
+      _sendQueue.removeFirst();
+    }
   }
 
   void _onEvent(RawSocketEvent ev) {
+    if (ev == RawSocketEvent.write) {
+      _flushSendQueue();
+      return;
+    }
     if (ev != RawSocketEvent.read) return;
     final s = _socket;
     if (s == null) return;
