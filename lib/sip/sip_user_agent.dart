@@ -29,6 +29,7 @@ import 'is_web.dart' if (dart.library.io) 'is_web_io.dart';
 import 'sdp.dart';
 import 'sip_file_logger.dart';
 import 'sip_message.dart';
+import 'srtp/srtp.dart' show SrtpSession;
 import 'transport.dart';
 import 'video/video_codec.dart';
 import 'video/video_session_platform.dart';
@@ -67,6 +68,24 @@ class SipCall {
   /// internal context held flag and is updated before [_emitCall] so the
   /// UI sees the change reactively.
   bool held = false;
+
+  /// True once audio is negotiated as SRTP.
+  bool secure = false;
+}
+
+/// SDES-SRTP policy (RFC 4568) for a [SipAccount].
+///
+/// SDES keys travel in the SDP, so use it with TLS or WSS signalling.
+enum SrtpMode {
+  /// Plain RTP. Offers with `RTP/SAVP` are rejected with 488.
+  off,
+
+  /// Offer `RTP/AVP` with `a=crypto` lines and use SRTP when the peer
+  /// accepts a key; answer with SRTP whenever an offer carries one.
+  optional,
+
+  /// Offer `RTP/SAVP`; reject (488) or hang up on peers without SRTP.
+  required,
 }
 
 class SipAccount {
@@ -78,6 +97,7 @@ class SipAccount {
     this.displayName,
     this.sessionExpires = 1800,
     this.minSE = 90,
+    this.srtp = SrtpMode.off,
   });
 
   final String username;
@@ -97,6 +117,9 @@ class SipAccount {
 
   /// RFC 4028 minimum session interval we will accept.
   final int minSE;
+
+  /// Whether audio uses SDES-SRTP. Video is always plain RTP.
+  final SrtpMode srtp;
 
   String get aor => 'sip:$username@$domain';
 
@@ -284,6 +307,16 @@ class SipUserAgent {
     }
 
     final sdpSid = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final offeredCrypto = acc.srtp == SrtpMode.off
+        ? const <SdpCrypto>[]
+        : [
+            for (final (tag, suite) in [
+              (1, SrtpSuite.aesCm128HmacSha1_80),
+              (2, SrtpSuite.aesCm128HmacSha1_32),
+            ])
+              SdpCrypto(tag: tag, suite: suite, keys: SrtpKeyMaterial.random()),
+          ];
+    final secure = acc.srtp == SrtpMode.required;
     final body = video == null
         ? buildG711Offer(
             username: acc.username,
@@ -292,6 +325,8 @@ class SipUserAgent {
             rtcpPort: media.localRtcpPort,
             sessionId: sdpSid,
             sessionVersion: sdpSid,
+            crypto: offeredCrypto,
+            secure: secure,
           )
         : buildAvOffer(
             username: acc.username,
@@ -301,6 +336,8 @@ class SipUserAgent {
             audioRtcpPort: media.localRtcpPort,
             sessionId: sdpSid,
             sessionVersion: sdpSid,
+            audioCrypto: offeredCrypto,
+            audioSecure: secure,
           );
 
     final extra = <String, String>{
@@ -341,6 +378,8 @@ class SipUserAgent {
     );
     ctx.media = media;
     ctx.video = video;
+    ctx.offeredCrypto = offeredCrypto;
+    ctx.audioProfile = secure ? sdpProfileSrtp : sdpProfileRtp;
     _calls[callId] = ctx;
     _emitCall(ctx.call);
     _send(invite);
@@ -485,6 +524,7 @@ class SipUserAgent {
                   rtcpPort: media.localRtcpPort,
                   sessionId: ctx.sdpSessionId,
                   sessionVersion: ctx.bumpSdpVersion(),
+                  crypto: ctx.localCrypto,
                 ))
         : buildAvOffer(
             username: acc.username,
@@ -500,6 +540,8 @@ class SipUserAgent {
             videoCodec: remoteVideo.codec,
             sessionId: ctx.sdpSessionId,
             sessionVersion: ctx.bumpSdpVersion(),
+            audioCrypto: [?ctx.localCrypto],
+            audioSecure: ctx.audioProfile == sdpProfileSrtp,
           );
 
     // RFC 4028: if the peer asked for timers, accept and choose refresher.
@@ -521,6 +563,11 @@ class SipUserAgent {
     _emitCall(ctx.call);
     _armSessionTimers(ctx);
     if (remoteAudio != null) {
+      final local = ctx.localCrypto;
+      final remote = ctx.remoteCrypto;
+      if (local != null && remote != null) {
+        _useSrtp(ctx, local: local, remote: remote);
+      }
       try {
         await media.start(remoteAudio.toEndpoint());
       } catch (e) {
@@ -680,6 +727,14 @@ class SipUserAgent {
             ctx.negotiatedAudioCodec = remoteAudio.codec;
             ctx.negotiatedDtmfPt = remoteAudio.telephoneEventPt;
             ctx.negotiatedDtmfRange = remoteAudio.telephoneEventRange;
+            if (!_acceptAnswerCrypto(ctx, remoteAudio)) {
+              _log(
+                'srtp: the answer has no a=crypto for our offer but SRTP '
+                'is required; hanging up',
+              );
+              hangup(ctx.call.id);
+              return;
+            }
           }
           final media = ctx.media;
           if (media != null && remoteAudio != null) {
@@ -792,6 +847,15 @@ class SipUserAgent {
       // Detect peer-initiated hold/resume from the offer's media direction.
       // RFC 3264 §8.4: peer's `a=sendonly` / `a=inactive` puts us on hold.
       final offered = parseSdpAudio(msg.body);
+      final srtpSuite = existing.localCrypto?.suite;
+      if (offered != null &&
+          srtpSuite != null &&
+          !offered.crypto.any((c) => c.suite == srtpSuite) &&
+          _account?.srtp == SrtpMode.required) {
+        _log('srtp: 488 for a re-offer without a=crypto (SRTP required)');
+        _send(_buildResponseFor(msg, 488, 'Not Acceptable Here'));
+        return;
+      }
       if (offered != null) {
         final wasHeld = existing.held;
         final peerHolds =
@@ -857,6 +921,32 @@ class SipUserAgent {
       }
     }
 
+    // SDES-SRTP: take the first offered key we support; refuse offers we
+    // can't satisfy before ringing.
+    final offeredAudio = parseSdpAudio(msg.body);
+    final srtpMode = acc?.srtp ?? SrtpMode.off;
+    final remoteCrypto = srtpMode == SrtpMode.off
+        ? null
+        : offeredAudio?.crypto.firstOrNull;
+    if (offeredAudio != null &&
+        remoteCrypto == null &&
+        (offeredAudio.profile.contains('SAVP') ||
+            srtpMode == SrtpMode.required)) {
+      _log(
+        'srtp: 488 for an ${offeredAudio.profile} offer with '
+        '${offeredAudio.crypto.length} usable a=crypto (SRTP ${srtpMode.name})',
+      );
+      _send(
+        _buildResponseFor(
+          msg,
+          488,
+          'Not Acceptable Here',
+          addToTag: _shortTag(),
+        ),
+      );
+      return;
+    }
+
     final ringing = _buildResponseFor(msg, 180, 'Ringing', addToTag: localTag);
     _send(ringing);
 
@@ -879,6 +969,15 @@ class SipUserAgent {
     ctx.refresher = refresher;
     ctx.remoteTag = msg.fromTag;
     ctx.remoteContact = _firstContactUri(msg);
+    ctx.audioProfile = offeredAudio?.profile ?? sdpProfileRtp;
+    if (remoteCrypto != null) {
+      ctx.remoteCrypto = remoteCrypto;
+      ctx.localCrypto = SdpCrypto(
+        tag: remoteCrypto.tag,
+        suite: remoteCrypto.suite,
+        keys: SrtpKeyMaterial.random(),
+      );
+    }
     // RFC 3261 §12.1.1: UAS route set = Record-Route in forward order.
     final rrUas = msg.headersAll('Record-Route');
     if (rrUas.isNotEmpty) ctx.routeSet = rrUas.map(extractUri).toList();
@@ -1447,6 +1546,13 @@ class SipUserAgent {
       direction: ctx.held ? SdpDirection.sendonly : SdpDirection.sendrecv,
       sessionId: ctx.sdpSessionId,
       sessionVersion: ctx.bumpSdpVersion(),
+      // Re-offers keep the negotiated SRTP key (RFC 4568 §7.1.4); auth and
+      // 422 retries of the initial INVITE resend the pending offer's keys.
+      crypto: switch (ctx.localCrypto) {
+        final local? => [local],
+        null => ctx.offeredCrypto,
+      },
+      secure: ctx.audioProfile == sdpProfileSrtp,
     );
   }
 
@@ -1478,6 +1584,7 @@ class SipUserAgent {
         codec: ctx.negotiatedAudioCodec!,
         telephoneEventPt: ctx.negotiatedDtmfPt,
         telephoneEventRange: ctx.negotiatedDtmfRange,
+        profile: ctx.audioProfile,
       );
     }
     if (answerOffer == null) {
@@ -1507,7 +1614,78 @@ class SipUserAgent {
       direction: direction,
       sessionId: ctx.sdpSessionId,
       sessionVersion: ctx.bumpSdpVersion(),
+      crypto: newOffer == null
+          ? ctx.localCrypto
+          : _reofferCrypto(ctx, newOffer),
     );
+  }
+
+  /// The `a=crypto` answering a re-offer on an SRTP call, or null when the
+  /// call is plain RTP or the re-offer dropped SRTP (the call then falls
+  /// back to RTP). A changed peer key re-keys inbound media only; our own
+  /// key and SRTP state continue (RFC 4568 §7.1.4).
+  SdpCrypto? _reofferCrypto(_CallContext ctx, SdpAudio offer) {
+    final local = ctx.localCrypto;
+    if (local == null) return null;
+    final match = offer.crypto.where((c) => c.suite == local.suite).firstOrNull;
+    final media = ctx.media;
+    if (match == null) {
+      _log('srtp: re-offer without a=crypto; continuing with plain RTP');
+      ctx.localCrypto = null;
+      ctx.remoteCrypto = null;
+      ctx.audioProfile = sdpProfileRtp;
+      ctx.call.secure = false;
+      media?.srtp = null;
+      return null;
+    }
+    if (match.keys != ctx.remoteCrypto?.keys) {
+      _log('srtp: peer changed its key; re-keying inbound media');
+      media?.srtp = media.srtp?.withRemote(match.keys);
+    }
+    ctx.remoteCrypto = match;
+    ctx.audioProfile = offer.profile;
+    return ctx.localCrypto = SdpCrypto(
+      tag: match.tag,
+      suite: local.suite,
+      keys: local.keys,
+    );
+  }
+
+  /// Applies the answer to our SRTP offer. False when SRTP was required
+  /// and the answer accepted none of our keys.
+  bool _acceptAnswerCrypto(_CallContext ctx, SdpAudio answer) {
+    final offered = ctx.offeredCrypto;
+    if (offered.isEmpty) return true;
+    ctx.offeredCrypto = const [];
+    for (final remote in answer.crypto) {
+      final local = offered
+          .where((o) => o.tag == remote.tag && o.suite == remote.suite)
+          .firstOrNull;
+      if (local != null) {
+        ctx.audioProfile = answer.profile;
+        _useSrtp(ctx, local: local, remote: remote);
+        return true;
+      }
+    }
+    ctx.audioProfile = sdpProfileRtp;
+    return _account?.srtp != SrtpMode.required;
+  }
+
+  void _useSrtp(
+    _CallContext ctx, {
+    required SdpCrypto local,
+    required SdpCrypto remote,
+  }) {
+    ctx.localCrypto = local;
+    ctx.remoteCrypto = remote;
+    ctx.media?.srtp = SrtpSession(
+      suite: local.suite,
+      local: local.keys,
+      remote: remote.keys,
+    );
+    ctx.call.secure = true;
+    _log('srtp: ${local.suite.sdpName}');
+    _emitCall(ctx.call);
   }
 
   /// Best-effort "public" host to put in `c=` / `o=`. Prefers an explicit
@@ -1579,8 +1757,10 @@ class SipUserAgent {
   }
 
   static String? _extractBranch(String viaHeader) {
-    final m = RegExp(r'branch=([^\s;,>]+)', caseSensitive: false)
-        .firstMatch(viaHeader);
+    final m = RegExp(
+      r'branch=([^\s;,>]+)',
+      caseSensitive: false,
+    ).firstMatch(viaHeader);
     return m?.group(1);
   }
 
@@ -1673,6 +1853,15 @@ class _CallContext {
   /// Telephone-event PT and fmtp range carried alongside [negotiatedAudioCodec].
   int? negotiatedDtmfPt;
   String? negotiatedDtmfRange;
+
+  /// SDES-SRTP: the `a=crypto` lines of our pending offer, then the pair
+  /// in use (our key, the peer's key). Null keys mean plain RTP.
+  List<SdpCrypto> offeredCrypto = const [];
+  SdpCrypto? localCrypto;
+  SdpCrypto? remoteCrypto;
+
+  /// Profile of the negotiated `m=audio` line, kept in re-offers.
+  String audioProfile = sdpProfileRtp;
 
   // RFC 4028 state.
   int? proposedSE;

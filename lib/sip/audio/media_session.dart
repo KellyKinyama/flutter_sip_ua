@@ -21,6 +21,8 @@ import 'dart:typed_data';
 
 import 'package:record/record.dart';
 
+import '../srtp/srtp.dart';
+
 import 'audio_sink.dart';
 import 'g711.dart';
 import 'jitter_buffer.dart';
@@ -101,6 +103,15 @@ class MediaSession {
   /// When true, mic input is dropped before RTP encoding (audio still
   /// flows in the receive direction).
   bool muted = false;
+
+  /// SDES-SRTP keys for this stream, or null for plain RTP. Every RTP,
+  /// RTCP and DTMF packet is protected with it, and inbound packets that
+  /// fail authentication or replay checks are dropped.
+  SrtpSession? srtp;
+
+  /// Inbound packets dropped by [srtp] (bad tag, replay, not SRTP).
+  int get srtpRejected => _srtpRejected;
+  int _srtpRejected = 0;
 
   /// Where decoded inbound PCM goes for playback. The default sink is a
   /// no-op so the signalling-only behaviour is preserved unless the host
@@ -390,7 +401,7 @@ class MediaSession {
       _rtpTimestamp & 0xFFFFFFFF,
       marker: _markNextPacket,
     );
-    _rtpOut!.send(pkt, addr, remote.port);
+    _sendRtp(pkt, addr, remote.port);
     _maybeTapOutbound(state, payload.length, marker: _markNextPacket);
     _markNextPacket = false;
     stats.onSent(payload.length, _rtpTimestamp & 0xFFFFFFFF);
@@ -411,7 +422,9 @@ class MediaSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
-    final pkt = parseRtp(dg.data);
+    final data = _unprotect(dg.data, rtcp: false);
+    if (data == null) return;
+    final pkt = parseRtp(data);
     if (pkt == null) return;
 
     // Symmetric RTP: snap onto the actual source address/port observed for
@@ -452,6 +465,35 @@ class MediaSession {
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+
+  void _sendRtp(Uint8List packet, InternetAddress addr, int port) {
+    final s = srtp;
+    _rtpOut!.send(
+      s == null ? packet : s.outbound.protectRtp(packet),
+      addr,
+      port,
+    );
+  }
+
+  void _sendRtcp(Uint8List packet, InternetAddress addr) {
+    final s = srtp;
+    _rtcpOut!.send(
+      s == null ? packet : s.outbound.protectRtcp(packet),
+      addr,
+      _remoteRtcpPort,
+    );
+  }
+
+  /// [data] as plain (S)RTP(C)P, or null when SRTP rejects it.
+  Uint8List? _unprotect(Uint8List data, {required bool rtcp}) {
+    final s = srtp;
+    if (s == null) return data;
+    final clear = rtcp
+        ? s.inbound.unprotectRtcp(data)
+        : s.inbound.unprotectRtp(data);
+    if (clear == null) _srtpRejected++;
+    return clear;
+  }
 
   /// Treat raw little-endian PCM bytes from `record` as Int16.
   static Int16List _bytesToInt16(Uint8List bytes) {
@@ -501,7 +543,9 @@ class MediaSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
-    final packets = parseRtcp(dg.data);
+    final data = _unprotect(dg.data, rtcp: true);
+    if (data == null) return;
+    final packets = parseRtcp(data);
     _maybeTapRtcpInbound(packets, dg.data.length);
     for (final p in packets) {
       if (p is RtcpSr) {
@@ -564,7 +608,7 @@ class MediaSession {
     final compound = Uint8List(head.length + sdes.length)
       ..setRange(0, head.length, head)
       ..setRange(head.length, head.length + sdes.length, sdes);
-    _rtcpOut!.send(compound, addr, _remoteRtcpPort);
+    _sendRtcp(compound, addr);
     _maybeTapRtcpOutbound(
       compound.length,
       sender: stats.sentPackets > 0,
@@ -579,7 +623,7 @@ class MediaSession {
     if (rtcp == null || addr == null || state == null) return;
     if (_remoteRtcpPort == 0) return;
     final bye = GoodBye(sources: [state.ssrc]).toBytes();
-    _rtcpOut!.send(bye, addr, _remoteRtcpPort);
+    _sendRtcp(bye, addr);
   }
 
   // ---------------------------------------------------------------------------
@@ -632,7 +676,7 @@ class MediaSession {
         durationSamples: samples,
       );
       final pkt = makeRtpPacket(dtmfState, payload, startTs, marker: marker);
-      _rtpOut!.send(pkt, addr, remote.port);
+      _sendRtp(pkt, addr, remote.port);
       // The payload type doesn't carry octet-counted audio, so don't
       // advance the audio RTP timestamp here.
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -647,7 +691,7 @@ class MediaSession {
     );
     for (var i = 0; i < 3; i++) {
       final pkt = makeRtpPacket(dtmfState, endPayload, startTs);
-      _rtpOut!.send(pkt, addr, remote.port);
+      _sendRtp(pkt, addr, remote.port);
     }
 
     // Sync the audio sequence forward past the DTMF packets.

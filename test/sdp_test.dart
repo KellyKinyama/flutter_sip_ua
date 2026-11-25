@@ -155,4 +155,87 @@ a=recvonly
       expect(b, contains('o=x 12345 12346 IN IP4 1.1.1.1'));
     });
   });
+
+  group('SDES-SRTP', () {
+    final keys = SrtpKeyMaterial.random();
+    final offerCrypto = [
+      SdpCrypto(tag: 1, suite: SrtpSuite.aesCm128HmacSha1_80, keys: keys),
+      SdpCrypto(
+        tag: 2,
+        suite: SrtpSuite.aesCm128HmacSha1_32,
+        keys: SrtpKeyMaterial.random(),
+      ),
+    ];
+
+    test('an offer carries a=crypto lines that parse back', () {
+      final sdp = buildG711Offer(
+        username: 'a',
+        localHost: '10.0.0.5',
+        localPort: 40000,
+        crypto: offerCrypto,
+      );
+
+      expect(sdp, contains('m=audio 40000 RTP/AVP 0 8 101'));
+      expect(
+        sdp,
+        contains('a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:${keys.inline}'),
+      );
+      final parsed = parseSdpAudio(sdp)!;
+      expect(parsed.profile, sdpProfileRtp);
+      expect(parsed.crypto.map((c) => (c.tag, c.suite, c.keys)), [
+        for (final c in offerCrypto) (c.tag, c.suite, c.keys),
+      ]);
+    });
+
+    test('a secure offer uses RTP/SAVP and the answer mirrors it', () {
+      final offer = parseSdpAudio(
+        buildG711Offer(
+          username: 'a',
+          localHost: '10.0.0.5',
+          localPort: 40000,
+          crypto: offerCrypto,
+          secure: true,
+        ),
+      )!;
+      expect(offer.profile, sdpProfileSrtp);
+
+      final chosen = SdpCrypto(
+        tag: 2,
+        suite: SrtpSuite.aesCm128HmacSha1_32,
+        keys: SrtpKeyMaterial.random(),
+      );
+      final answer = buildG711Answer(
+        username: 'b',
+        localHost: '10.0.0.6',
+        localPort: 50000,
+        remoteOffer: offer,
+        crypto: chosen,
+      );
+
+      expect(answer, contains('m=audio 50000 RTP/SAVP 0 101'));
+      expect(answer, contains(chosen.attribute));
+      expect('a=crypto'.allMatches(answer), hasLength(1));
+    });
+
+    test(
+      'lifetimes are accepted; MKIs, unknown suites and bad keys are not',
+      () {
+        final inline = keys.inline;
+        SdpCrypto? parse(String rest) => SdpCrypto.tryParse('a=crypto:$rest');
+
+        expect(parse('7 AES_CM_128_HMAC_SHA1_80 inline:$inline|2^31')?.tag, 7);
+        expect(
+          parse('1 AES_CM_128_HMAC_SHA1_80 inline:$inline|2^31|1:4'),
+          isNull,
+        );
+        expect(parse('1 AES_CM_128_HMAC_SHA1_80 inline:$inline|1:4'), isNull);
+        expect(parse('1 AEAD_AES_256_GCM inline:$inline'), isNull);
+        expect(parse('1 AES_CM_128_HMAC_SHA1_80 inline:c2hvcnQ='), isNull);
+        expect(
+          parse('1 AES_CM_128_HMAC_SHA1_80 inline:$inline UNENCRYPTED_SRTP'),
+          isNull,
+        );
+      },
+    );
+  });
 }

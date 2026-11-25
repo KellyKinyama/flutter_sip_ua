@@ -51,6 +51,7 @@ dependencies:
   # Optional native-only RTP-over-QUIC side channel (WebTransport
   # DATAGRAMs). Imported conditionally so web builds aren't affected.
   pure_dart_quic: ^1.0.2
+  pointycastle: ^4.0.0          # AES for SRTP (AES_CM_128_HMAC_SHA1_*)
 
 dev_dependencies:
   flutter_test:

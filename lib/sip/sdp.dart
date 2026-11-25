@@ -3,9 +3,56 @@
 library;
 
 import 'audio/rtp_types.dart';
+import 'srtp/srtp.dart';
+
+export 'srtp/srtp.dart' show SrtpKeyMaterial, SrtpSuite;
 
 /// Direction attribute (RFC 4566 §6).
 enum SdpDirection { sendrecv, sendonly, recvonly, inactive }
+
+/// Plain RTP profile, also used for best-effort SRTP (`a=crypto` offered
+/// on `RTP/AVP`).
+const String sdpProfileRtp = 'RTP/AVP';
+
+/// Secure RTP profile (RFC 3711): only SRTP is acceptable.
+const String sdpProfileSrtp = 'RTP/SAVP';
+
+/// One SDES `a=crypto` attribute (RFC 4568): tag, suite and inline key.
+class SdpCrypto {
+  const SdpCrypto({required this.tag, required this.suite, required this.keys});
+
+  final int tag;
+  final SrtpSuite suite;
+  final SrtpKeyMaterial keys;
+
+  String get attribute =>
+      'a=crypto:$tag ${suite.sdpName} inline:${keys.inline}';
+
+  /// Parses `a=crypto:<tag> <suite> inline:<key||salt>[|<lifetime>]`.
+  /// `null` for unknown suites, several keys, MKIs or session parameters,
+  /// none of which this client supports.
+  static SdpCrypto? tryParse(String line) {
+    if (!line.startsWith('a=crypto:')) return null;
+    final parts = line
+        .substring('a=crypto:'.length)
+        .trim()
+        .split(RegExp(r'\s+'));
+    if (parts.length != 3) return null;
+    final tag = int.tryParse(parts[0]);
+    final suite = SrtpSuite.fromSdpName(parts[1]);
+    if (tag == null || suite == null || !parts[2].startsWith('inline:')) {
+      return null;
+    }
+    final fields = parts[2].substring('inline:'.length).split('|');
+    // key||salt [| lifetime] — an MKI field ("1:4") is not supported.
+    if (fields.length > 2 || (fields.length == 2 && fields[1].contains(':'))) {
+      return null;
+    }
+    final keys = SrtpKeyMaterial.fromInline(fields[0]);
+    if (keys == null) return null;
+    return SdpCrypto(tag: tag, suite: suite, keys: keys);
+  }
+}
 
 class SdpAudio {
   const SdpAudio({
@@ -16,6 +63,8 @@ class SdpAudio {
     this.direction = SdpDirection.sendrecv,
     this.telephoneEventPt,
     this.telephoneEventRange,
+    this.profile = sdpProfileRtp,
+    this.crypto = const [],
   });
 
   /// Connection address from `c=`.
@@ -41,6 +90,12 @@ class SdpAudio {
   /// `0-15` or `0-16`). Null when no fmtp line was present.
   final String? telephoneEventRange;
 
+  /// Transport profile from `m=audio`: [sdpProfileRtp] or [sdpProfileSrtp].
+  final String profile;
+
+  /// Supported `a=crypto` attributes, in the peer's preference order.
+  final List<SdpCrypto> crypto;
+
   /// Effective RTCP port (explicit if signalled, otherwise port + 1).
   int get effectiveRtcpPort => rtcpPort ?? (port + 1);
 
@@ -56,6 +111,8 @@ class SdpAudio {
 /// Build a minimal SDP offer/answer for a G.711 audio session.
 ///
 /// Also advertises RFC 4733 `telephone-event` (DTMF) on PT 101 by default.
+/// [crypto] adds SDES `a=crypto` lines; [secure] uses `RTP/SAVP` (SRTP
+/// required) instead of `RTP/AVP` (SRTP optional).
 ///
 /// [sessionId] / [sessionVersion] should be supplied (and version
 /// monotonically incremented) for re-INVITEs in the same dialog so the
@@ -72,6 +129,8 @@ String buildG711Offer({
   SdpDirection direction = SdpDirection.sendrecv,
   int? sessionId,
   int? sessionVersion,
+  List<SdpCrypto> crypto = const [],
+  bool secure = false,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -89,13 +148,14 @@ String buildG711Offer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $localPort RTP/AVP $ptList',
+    'm=audio $localPort ${secure ? sdpProfileSrtp : sdpProfileRtp} $ptList',
     for (final v in pts) 'a=rtpmap:${v.payloadType} ${v.rtpmap}/8000',
     if (telephoneEventPt != null) ...[
       'a=rtpmap:$telephoneEventPt telephone-event/8000',
       'a=fmtp:$telephoneEventPt $telephoneEventRange',
     ],
     if (rtcpPort != null) 'a=rtcp:$rtcpPort',
+    for (final c in crypto) c.attribute,
     'a=ptime:20',
     'a=${_directionToken(direction)}',
   ];
@@ -108,6 +168,9 @@ String buildG711Offer({
 /// codec we agreed to use plus (optionally) the peer's telephone-event
 /// payload type — not a fresh full menu. That matters for peers that
 /// pick the first PT from our answer instead of intersecting again.
+///
+/// The profile mirrors the offer's (RFC 3264 §6). [crypto] is the chosen
+/// `a=crypto` (same tag and suite as the offered one, our own key).
 String buildG711Answer({
   required String username,
   required String localHost,
@@ -117,6 +180,7 @@ String buildG711Answer({
   SdpDirection direction = SdpDirection.sendrecv,
   int? sessionId,
   int? sessionVersion,
+  SdpCrypto? crypto,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -131,13 +195,14 @@ String buildG711Answer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $localPort RTP/AVP ${ptNumbers.join(' ')}',
+    'm=audio $localPort ${remoteOffer.profile} ${ptNumbers.join(' ')}',
     'a=rtpmap:${codec.payloadType} ${codec.rtpmap}/8000',
     if (dtmfPt != null) ...[
       'a=rtpmap:$dtmfPt telephone-event/8000',
       'a=fmtp:$dtmfPt $dtmfRange',
     ],
     if (rtcpPort != null) 'a=rtcp:$rtcpPort',
+    ?crypto?.attribute,
     'a=ptime:20',
     'a=${_directionToken(direction)}',
   ];
@@ -169,6 +234,7 @@ SdpAudio? parseSdpAudio(String sdp) {
   int? telephoneEventPt;
   // fmtp parameters keyed by payload type (e.g. {101: '0-16'}).
   final fmtpByPt = <int, String>{};
+  final crypto = <SdpCrypto>[];
   // Track which payload types appear in m= and any rtpmap entries so we
   // can pick PCMU (0) or PCMA (8) deterministically.
   final ptInMedia = <int>[];
@@ -205,6 +271,9 @@ SdpAudio? parseSdpAudio(String sdp) {
           if (name == 'TELEPHONE-EVENT') telephoneEventPt = pt;
         }
       }
+    } else if (inAudio && line.startsWith('a=crypto:')) {
+      final c = SdpCrypto.tryParse(line);
+      if (c != null) crypto.add(c);
     } else if (inAudio && line.startsWith('a=rtcp:')) {
       // a=rtcp:<port> [<nettype> <addrtype> <addr>]
       final rest = line.substring('a=rtcp:'.length).trim();
@@ -283,6 +352,8 @@ SdpAudio? parseSdpAudio(String sdp) {
     telephoneEventRange: telephoneEventPt == null
         ? null
         : fmtpByPt[telephoneEventPt],
+    profile: mParts[2],
+    crypto: crypto,
   );
 }
 
@@ -349,6 +420,8 @@ String buildAvOffer({
   SdpDirection direction = SdpDirection.sendrecv,
   int? sessionId,
   int? sessionVersion,
+  List<SdpCrypto> audioCrypto = const [],
+  bool audioSecure = false,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -365,13 +438,15 @@ String buildAvOffer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $audioPort RTP/AVP ${audioPtNumbers.join(' ')}',
+    'm=audio $audioPort ${audioSecure ? sdpProfileSrtp : sdpProfileRtp} '
+        '${audioPtNumbers.join(' ')}',
     for (final v in audioPts) 'a=rtpmap:${v.payloadType} ${v.rtpmap}/8000',
     if (telephoneEventPt != null) ...[
       'a=rtpmap:$telephoneEventPt telephone-event/8000',
       'a=fmtp:$telephoneEventPt $telephoneEventRange',
     ],
     if (audioRtcpPort != null) 'a=rtcp:$audioRtcpPort',
+    for (final c in audioCrypto) c.attribute,
     'a=ptime:20',
     'a=${_directionToken(direction)}',
     if (videoPort != null) ...[

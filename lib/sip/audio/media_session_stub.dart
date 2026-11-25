@@ -3,6 +3,7 @@
 /// forget to gate media setup behind a platform check fail loudly.
 library;
 
+import '../srtp/srtp.dart';
 import 'audio_sink.dart';
 import 'rtp_types.dart';
 
@@ -25,6 +26,10 @@ class MediaSession {
   }
 
   bool muted = false;
+
+  SrtpSession? srtp;
+
+  int get srtpRejected => 0;
 
   int get localPort => 0;
   int get localRtcpPort => 0;
