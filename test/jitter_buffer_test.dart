@@ -12,6 +12,22 @@ PcmFrame _frame(int seq) => PcmFrame(
 
 void main() {
   group('JitterBuffer', () {
+    test('restart accepts a new source with older sequence numbers', () {
+      final sink = CapturingAudioSink();
+      final jb = JitterBuffer(sink: sink, targetFrames: 1);
+      jb.push(1000, _frame(1000));
+      jb.push(1001, _frame(1001));
+      expect(sink.frames, hasLength(1));
+
+      jb.push(40, _frame(40));
+      expect(jb.lateDrops, 1, reason: 'looks late without a restart');
+
+      jb.restart();
+      jb.push(40, _frame(40));
+      jb.push(41, _frame(41));
+      expect(sink.frames.last.pcm.first, 40);
+      expect(jb.lateDrops, 1);
+    });
     test('does not release until target depth is reached', () {
       final sink = CapturingAudioSink();
       final jb = JitterBuffer(sink: sink, targetFrames: 3);

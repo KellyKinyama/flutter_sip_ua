@@ -71,6 +71,11 @@ class SipCall {
 
   /// True once audio is negotiated as SRTP.
   bool secure = false;
+
+  /// Progress of a transfer this side requested ([SipUserAgent.transfer],
+  /// [SipUserAgent.attendedTransfer]): the latest status the peer
+  /// reported (100 trying, 2xx done, 3xx-6xx failed), or null.
+  int? transferStatus;
 }
 
 /// SDES-SRTP policy (RFC 4568) for a [SipAccount].
@@ -465,6 +470,79 @@ class SipUserAgent {
     _markEnded(ctx);
   }
 
+  /// Blind transfer (RFC 3515): asks the peer of active call [callId] to
+  /// call [target] instead. Progress lands in [SipCall.transferStatus];
+  /// on success the peer (or PBX) ends this call.
+  void transfer(String callId, String target) {
+    final acc = _account;
+    final ctx = _calls[callId];
+    if (acc == null || ctx == null || ctx.call.state != CallState.active) {
+      return;
+    }
+    _sendRefer(ctx, acc, '<${_normaliseTarget(target, acc.domain)}>');
+  }
+
+  /// Attended transfer (RFC 3891): connects the peer of [callId] with
+  /// the peer of [consultCallId], an active call this side made or took
+  /// to consult the target. Both calls end on success.
+  void attendedTransfer(String callId, String consultCallId) {
+    final acc = _account;
+    final ctx = _calls[callId];
+    final consult = _calls[consultCallId];
+    if (acc == null ||
+        ctx == null ||
+        consult == null ||
+        ctx.call.state != CallState.active ||
+        consult.call.state != CallState.active ||
+        consult.remoteTag == null) {
+      return;
+    }
+    // Replaces names the consultation dialog from the target's side:
+    // its tag is the to-tag, ours the from-tag.
+    final replaces = Uri.encodeComponent(
+      '$consultCallId;to-tag=${consult.remoteTag};from-tag=${consult.localTag}',
+    );
+    _sendRefer(ctx, acc, '<${consult.call.remoteParty}?Replaces=$replaces>');
+  }
+
+  void _sendRefer(_CallContext ctx, SipAccount acc, String referTo) {
+    final target = ctx.remoteContact ?? ctx.call.remoteParty;
+    final refer = _buildRequest(
+      method: 'REFER',
+      requestUri: target,
+      callId: ctx.call.id,
+      fromTag: ctx.localTag,
+      cseq: _nextCseq(),
+      branch: _branch(),
+      target: target,
+      account: acc,
+      toTag: ctx.remoteTag,
+      toDialogUri: ctx.call.remoteParty,
+      routeSet: ctx.routeSet,
+      extra: {'Refer-To': referTo, 'Referred-By': '<${acc.aor}>'},
+    );
+    _send(refer);
+    _setTransferStatus(ctx, 100);
+  }
+
+  /// A refer-event NOTIFY (RFC 3515 §2.4.4): its `message/sipfrag` body
+  /// carries the status line of the transferee's call to the target.
+  void _onReferNotify(SipMessage msg) {
+    final event = msg.header('Event') ?? msg.header('o') ?? '';
+    if (!event.trim().toLowerCase().startsWith('refer')) return;
+    final ctx = _calls[msg.callId];
+    if (ctx == null) return;
+    final m = RegExp(r'^SIP/2\.0\s+(\d{3})').firstMatch(msg.body.trim());
+    if (m == null) return;
+    _log('transfer: ${msg.body.trim()}');
+    _setTransferStatus(ctx, int.parse(m.group(1)!));
+  }
+
+  void _setTransferStatus(_CallContext ctx, int status) {
+    ctx.call.transferStatus = status;
+    _emitCall(ctx.call);
+  }
+
   Future<void> answer(
     String callId, {
     VideoEncoder? videoEncoder,
@@ -760,6 +838,9 @@ class SipUserAgent {
       } else {
         _markEnded(ctx);
       }
+    } else if (cseqMethod == 'REFER') {
+      // 202: progress follows in NOTIFYs; anything else ends the attempt.
+      if (code >= 300) _setTransferStatus(ctx, code);
     } else if (cseqMethod == 'BYE' || cseqMethod == 'CANCEL') {
       _markEnded(ctx);
     }
@@ -827,6 +908,9 @@ class SipUserAgent {
         );
         return;
       case 'NOTIFY':
+        _send(_buildResponseFor(msg, 200, 'OK'));
+        _onReferNotify(msg);
+        return;
       case 'INFO':
         _send(_buildResponseFor(msg, 200, 'OK'));
         return;
@@ -890,6 +974,7 @@ class SipUserAgent {
         ),
       );
       existing.lastInvite = msg;
+      if (offered != null) _followReoffer(existing, offered);
       _armSessionTimers(existing);
       return;
     }
@@ -1286,10 +1371,10 @@ class SipUserAgent {
     final tx = _transport!;
     final scheme = tx.protocol;
     final localHost = _localContactHost();
-    final fromDisplay =
-        account.displayName == null ? '' : '"${account.displayName}" ';
-    final toUri =
-        method == 'REGISTER' ? account.aor : (toDialogUri ?? target);
+    final fromDisplay = account.displayName == null
+        ? ''
+        : '"${account.displayName}" ';
+    final toUri = method == 'REGISTER' ? account.aor : (toDialogUri ?? target);
     final toLine = toTag == null ? '<$toUri>' : '<$toUri>;tag=$toTag';
 
     // RFC 3261 §12.2.1.1: apply route set.
@@ -1671,6 +1756,23 @@ class SipUserAgent {
     return _account?.srtp != SrtpMode.required;
   }
 
+  /// Follows a re-offer that moved the peer (a transfer re-INVITE):
+  /// re-targets RTP to the new `c=`/`m=`. A new SRTP key was already taken
+  /// by [_reofferCrypto] while answering.
+  void _followReoffer(_CallContext ctx, SdpAudio offered) {
+    ctx.negotiatedAudioCodec = offered.codec;
+    final media = ctx.media;
+    final was = media?.signalledRemote;
+    if (media == null || was == null) return;
+    final to = offered.toEndpoint();
+    if (was.host != to.host || was.port != to.port || was.codec != to.codec) {
+      _log('media: peer moved to ${to.host}:${to.port} (${to.codec.name})');
+      media.retarget(to).catchError((Object e) {
+        _log('media: failed to retarget: $e');
+      });
+    }
+  }
+
   void _useSrtp(
     _CallContext ctx, {
     required SdpCrypto local,
@@ -1914,10 +2016,10 @@ class _Retransmitter {
     required this.isInvite,
   }) {
     _arm(_t1Ms);
-    _timeoutTimer = Timer(
-      const Duration(milliseconds: _timeoutMs),
-      () { cancel(); onTimeout(); },
-    );
+    _timeoutTimer = Timer(const Duration(milliseconds: _timeoutMs), () {
+      cancel();
+      onTimeout();
+    });
   }
 
   final String raw;

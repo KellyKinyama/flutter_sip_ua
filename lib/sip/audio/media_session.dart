@@ -97,6 +97,18 @@ class MediaSession {
   /// inbound packet (symmetric RTP, RFC 4961).
   bool _symmetricLocked = false;
 
+  /// The remote endpoint as signalled in SDP (before symmetric latching).
+  RtpEndpoint? get signalledRemote => _signalled;
+  RtpEndpoint? _signalled;
+
+  /// SSRC of the last inbound packet; a change restarts the jitter buffer.
+  int? _sourceSsrc;
+
+  /// The source before [retarget]: its in-flight packets must not latch
+  /// symmetric RTP back onto it, nor play.
+  ({InternetAddress address, int port, int ssrc})? _staleSource;
+  ({InternetAddress address, int port})? _latchedFrom;
+
   /// Stats used to populate SR/RR.
   final RtpStats stats = RtpStats();
 
@@ -215,6 +227,7 @@ class MediaSession {
       throw StateError('Call bindLocalPort() before start()');
     }
     _remote = remote;
+    _signalled = remote;
     _codec = remote.codec;
     try {
       _remoteAddr = InternetAddress(remote.host);
@@ -309,6 +322,43 @@ class MediaSession {
     });
   }
 
+  /// Send to a new remote endpoint on a started session, e.g. after a
+  /// re-INVITE moved the peer (a transfer). Keeps the mic, sockets and
+  /// SSRC; symmetric RTP latches again onto the new peer's packets.
+  Future<void> retarget(RtpEndpoint remote) async {
+    final state = _state;
+    if (_socket == null || state == null) return;
+    InternetAddress addr;
+    try {
+      addr = InternetAddress(remote.host);
+    } catch (_) {
+      final list = await InternetAddress.lookup(remote.host);
+      if (list.isEmpty) {
+        throw SocketException('Cannot resolve ${remote.host}');
+      }
+      addr = list.first;
+    }
+    _remote = remote;
+    _signalled = remote;
+    _remoteAddr = addr;
+    _remoteRtcpAddr = addr;
+    if (remote.codec != _codec) {
+      _codec = remote.codec;
+      _state = RtpState(
+        ssrc: state.ssrc,
+        payloadType: _codec.payloadType,
+        initialSequenceNumber: state.seq,
+      );
+    }
+    _symmetricLocked = false;
+    final latched = _latchedFrom;
+    final ssrc = _sourceSsrc;
+    _staleSource = latched == null || ssrc == null
+        ? null
+        : (address: latched.address, port: latched.port, ssrc: ssrc);
+    _markNextPacket = true;
+  }
+
   /// Stop mic capture and close the RTP/RTCP sockets, sending RTCP BYE.
   Future<void> stop() async {
     _rtcpTimer?.cancel();
@@ -357,6 +407,10 @@ class MediaSession {
     _remoteAddr = null;
     _remoteRtcpAddr = null;
     _remote = null;
+    _signalled = null;
+    _sourceSsrc = null;
+    _staleSource = null;
+    _latchedFrom = null;
     _state = null;
     _symmetricLocked = false;
     _pcmAccum.clear();
@@ -426,6 +480,17 @@ class MediaSession {
     if (data == null) return;
     final pkt = parseRtp(data);
     if (pkt == null) return;
+    final stale = _staleSource;
+    if (stale != null &&
+        pkt.ssrc == stale.ssrc &&
+        dg.port == stale.port &&
+        dg.address == stale.address) {
+      return;
+    }
+    if (pkt.ssrc != _sourceSsrc) {
+      if (_sourceSsrc != null) _jitter?.restart();
+      _sourceSsrc = pkt.ssrc;
+    }
 
     // Symmetric RTP: snap onto the actual source address/port observed for
     // the first valid inbound packet so NATs that rewrite the public port
@@ -444,6 +509,8 @@ class MediaSession {
       }
       _remoteRtcpAddr = dg.address;
       _symmetricLocked = true;
+      _latchedFrom = (address: dg.address, port: dg.port);
+      _staleSource = null;
     }
 
     stats.onReceived(pkt, _g711ClockRate);
@@ -491,7 +558,19 @@ class MediaSession {
     final clear = rtcp
         ? s.inbound.unprotectRtcp(data)
         : s.inbound.unprotectRtp(data);
-    if (clear == null) _srtpRejected++;
+    if (clear == null) {
+      if (_shouldTap(_srtpRejected, _packetTapHead, _packetTapEvery) &&
+          data.length >= 12) {
+        final bd = ByteData.sublistView(data);
+        _packetTap?.call(
+          rtcp ? RtpFlow.rtcpIn : RtpFlow.rtpIn,
+          'srtp REJECT n=$_srtpRejected '
+          '${rtcp ? 'ssrc=0x${bd.getUint32(4).toRadixString(16)}' : 'seq=${bd.getUint16(2)} ssrc=0x${bd.getUint32(8).toRadixString(16)}'} '
+          'bytes=${data.length}',
+        );
+      }
+      _srtpRejected++;
+    }
     return clear;
   }
 

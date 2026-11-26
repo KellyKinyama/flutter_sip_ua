@@ -38,6 +38,10 @@ class MediaSession {
 
   Future<void> start(RtpEndpoint remote) async {}
 
+  RtpEndpoint? get signalledRemote => null;
+
+  Future<void> retarget(RtpEndpoint remote) async {}
+
   Future<void> stop() async {}
 
   Future<void> sendDtmf(

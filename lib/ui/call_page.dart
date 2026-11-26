@@ -36,14 +36,17 @@ class _CallPageState extends ConsumerState<CallPage>
   Duration _elapsed = Duration.zero;
   DateTime? _activeSince;
 
-  // UI-only toggles (Transfer / Record / Add-call have user-facing
-  // fallbacks since the UA doesn't yet implement REFER/conference).
+  // UI-only toggles (Record / Add-call have user-facing fallbacks since
+  // the UA doesn't yet implement recording/conference).
   bool _muted = false;
   bool _speaker = false;
   bool _showKeypad = false;
   bool _recording = false;
   bool _showStats = false;
   String _dtmfHistory = '';
+
+  /// The consultation call of an attended transfer being set up.
+  String? _consultCallId;
 
   late final AnimationController _pulse = AnimationController(
     vsync: this,
@@ -79,6 +82,10 @@ class _CallPageState extends ConsumerState<CallPage>
   }
 
   void _onUpdate(SipCall c) {
+    final failed = c.transferStatus;
+    if (failed != null && failed >= 300 && _call?.transferStatus != failed) {
+      _toast('Transfer failed ($failed)');
+    }
     setState(() => _call = c);
     if (c.state == CallState.active && _activeSince == null) {
       _activeSince = DateTime.now();
@@ -135,12 +142,29 @@ class _CallPageState extends ConsumerState<CallPage>
   }
 
   Future<void> _onTransfer() async {
+    final consult = _consultCallId;
+    if (consult != null && _ua.callById(consult)?.state == CallState.active) {
+      _ua.attendedTransfer(widget.callId, consult);
+      _consultCallId = null;
+      _toast('Connecting the transfer');
+      return;
+    }
     final req = await TransferSheet.show(context);
     if (req == null || !mounted) return;
+    if (!req.attended) {
+      _ua.transfer(widget.callId, req.target);
+      _toast('Transferring to ${req.target}');
+      return;
+    }
+    // Attended: hold this call and consult the target first.
+    _ua.setHold(widget.callId, true);
+    final call = await _ua.makeCall(req.target);
+    if (!mounted) return;
+    _consultCallId = call?.id;
     _toast(
-      req.attended
-          ? 'Attended transfer to ${req.target} not yet implemented'
-          : 'Blind transfer to ${req.target} not yet implemented',
+      call == null
+          ? 'Could not call ${req.target}'
+          : 'Calling ${req.target}: press Transfer again to connect',
     );
   }
 
@@ -202,7 +226,10 @@ class _CallPageState extends ConsumerState<CallPage>
             constraints: BoxConstraints(minHeight: constraints.maxHeight),
             child: IntrinsicHeight(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 12,
+                ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -225,10 +252,13 @@ class _CallPageState extends ConsumerState<CallPage>
                         padding: const EdgeInsets.only(top: 12),
                         child: Text(
                           _dtmfHistory,
-                          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            letterSpacing: 4,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(
+                                letterSpacing: 4,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
                         ),
                       ),
                     if (_showStats && state == CallState.active)

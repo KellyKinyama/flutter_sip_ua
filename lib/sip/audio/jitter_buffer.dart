@@ -111,6 +111,16 @@ class JitterBuffer {
     }
   }
 
+  /// Drop queued frames and the sequence history, for a new RTP source
+  /// (another SSRC, e.g. after a transfer) whose sequence numbers are
+  /// unrelated to the old one's.
+  void restart() {
+    _queue.clear();
+    _seqs.clear();
+    _lastReleasedSeq = null;
+    _playing = false;
+  }
+
   /// Flush every buffered frame to the sink and stop accepting input.
   Future<void> close() async {
     if (_closed) return;
