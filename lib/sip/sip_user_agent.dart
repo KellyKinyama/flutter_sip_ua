@@ -132,6 +132,32 @@ class SipAccount {
   Uri get wsUri => serverUri;
 }
 
+/// What a watched extension is doing, from its dialog event package
+/// NOTIFYs (RFC 4235): the busy lamp field state.
+enum BlfState {
+  /// Not known yet, or the subscription failed or ended.
+  unknown,
+  idle,
+
+  /// A call is ringing there.
+  ringing,
+
+  /// In a call, or calling out.
+  busy,
+}
+
+/// A [SipUserAgent.watch] target's latest [BlfState].
+class BlfStatus {
+  const BlfStatus({required this.target, required this.state, this.remote});
+
+  /// The watched URI (`sip:101@pbx.example.com`).
+  final String target;
+  final BlfState state;
+
+  /// The other party of the busiest dialog, when the server names it.
+  final String? remote;
+}
+
 class SipTextMessage {
   SipTextMessage({
     required this.from,
@@ -205,11 +231,25 @@ class SipUserAgent {
   final _callCtl = StreamController<SipCall>.broadcast();
   final _messageCtl = StreamController<SipTextMessage>.broadcast();
   final _logCtl = StreamController<String>.broadcast();
+  final _blfCtl = StreamController<BlfStatus>.broadcast();
+
+  /// BLF subscriptions by target URI, and by their Call-ID.
+  final Map<String, _BlfWatch> _watches = {};
 
   Stream<RegistrationState> get registrationStream => _registrationCtl.stream;
   Stream<SipCall> get callStream => _callCtl.stream;
   Stream<SipTextMessage> get messageStream => _messageCtl.stream;
   Stream<String> get logStream => _logCtl.stream;
+
+  /// Every change of a [watch]ed target's busy lamp.
+  Stream<BlfStatus> get blfStream => _blfCtl.stream;
+
+  /// The latest status of [target] (as passed to [watch]), if watched.
+  BlfStatus? blfStatus(String target) {
+    final acc = _account;
+    if (acc == null) return null;
+    return _watches[_normaliseTarget(target, acc.domain)]?.status;
+  }
 
   RegistrationState _regState = RegistrationState.unregistered;
   RegistrationState get registrationState => _regState;
@@ -251,6 +291,10 @@ class SipUserAgent {
     for (final ctx in _calls.values.toList()) {
       ctx.cancelTimers();
     }
+    for (final w in _watches.values) {
+      w.refresh?.cancel();
+    }
+    _watches.clear();
     if (_transport != null &&
         _account != null &&
         _regState == RegistrationState.registered) {
@@ -543,6 +587,178 @@ class SipUserAgent {
     _emitCall(ctx.call);
   }
 
+  // ===========================================================================
+  // Busy lamp fields (RFC 4235 dialog event package)
+  // ===========================================================================
+
+  /// Subscribes to [target]'s dialog state (an extension or park slot on
+  /// the PBX); changes arrive on [blfStream]. Refreshed until [unwatch].
+  void watch(String target, {int expires = 600}) {
+    final acc = _account;
+    if (acc == null) return;
+    final uri = _normaliseTarget(target, acc.domain);
+    if (_watches.containsKey(uri)) return;
+    final w = _BlfWatch(
+      target: uri,
+      callId: _uuid.v4(),
+      fromTag: _shortTag(),
+      expires: expires,
+    );
+    _watches[uri] = w;
+    _sendSubscribe(w, acc);
+  }
+
+  /// Ends the subscription [watch] started.
+  void unwatch(String target) {
+    final acc = _account;
+    if (acc == null) return;
+    final w = _watches.remove(_normaliseTarget(target, acc.domain));
+    if (w == null) return;
+    w.refresh?.cancel();
+    if (w.toTag != null) _sendSubscribe(w, acc, expires: 0);
+  }
+
+  void _sendSubscribe(
+    _BlfWatch w,
+    SipAccount acc, {
+    int? expires,
+    String? authorization,
+    String? authHeader,
+  }) {
+    w.cseq++;
+    final requestUri = w.remoteContact ?? w.target;
+    final req = _buildRequest(
+      method: 'SUBSCRIBE',
+      requestUri: requestUri,
+      callId: w.callId,
+      fromTag: w.fromTag,
+      cseq: w.cseq,
+      branch: _branch(),
+      target: requestUri,
+      account: acc,
+      toTag: w.toTag,
+      toDialogUri: w.target,
+      extra: {
+        'Event': 'dialog',
+        'Accept': 'application/dialog-info+xml',
+        'Expires': '${expires ?? w.expires}',
+        if (authorization != null) authHeader!: authorization,
+      },
+    );
+    w.lastRequestUri = requestUri;
+    _send(req);
+  }
+
+  _BlfWatch? _watchByCallId(String? callId) =>
+      _watches.values.where((w) => w.callId == callId).firstOrNull;
+
+  void _onSubscribeResponse(SipMessage msg) {
+    final w = _watchByCallId(msg.callId);
+    final acc = _account;
+    if (w == null || acc == null) return;
+    final code = msg.statusCode!;
+    if (code == 401 || code == 407) {
+      if (w.authAttempts++ >= 2) {
+        _setBlf(w, BlfState.unknown);
+        return;
+      }
+      final hdr =
+          msg.header(code == 401 ? 'WWW-Authenticate' : 'Proxy-Authenticate') ??
+          '';
+      final auth = _digest.authorize(
+        challenge: DigestChallenge.fromParams(parseAuthHeader(hdr)),
+        username: acc.username,
+        password: acc.password,
+        method: 'SUBSCRIBE',
+        uri: w.lastRequestUri ?? w.target,
+      );
+      _sendSubscribe(
+        w,
+        acc,
+        authorization: 'Digest $auth',
+        authHeader: code == 401 ? 'Authorization' : 'Proxy-Authorization',
+      );
+      return;
+    }
+    if (code >= 200 && code < 300) {
+      w.authAttempts = 0;
+      w.toTag ??= msg.toTag;
+      w.remoteContact = _firstContactUri(msg) ?? w.remoteContact;
+      final granted = int.tryParse(msg.header('Expires') ?? '') ?? w.expires;
+      w.refresh?.cancel();
+      if (granted > 0) {
+        w.refresh = Timer(
+          Duration(seconds: (granted * 0.8).floor().clamp(5, 1 << 30)),
+          () => _sendSubscribe(w, acc),
+        );
+      }
+      return;
+    }
+    if (code >= 300) {
+      _log('blf: ${w.target} subscription failed: $code');
+      _watches.remove(w.target);
+      _setBlf(w, BlfState.unknown);
+    }
+  }
+
+  /// A dialog event NOTIFY: true when it belongs to a [watch].
+  bool _onDialogNotify(SipMessage msg) {
+    final w = _watchByCallId(msg.callId);
+    if (w == null) return false;
+    w.toTag ??= msg.fromTag;
+    final body = msg.body;
+    final dialogs = RegExp(
+      r'<(?:\w+:)?dialog(?=[\s>])([^>]*)>([\s\S]*?)</(?:\w+:)?dialog>',
+    ).allMatches(body);
+    var state = BlfState.idle;
+    String? remote;
+    for (final d in dialogs) {
+      final s = RegExp(
+        r'<(?:\w+:)?state[^>]*>\s*(\w+)',
+      ).firstMatch(d.group(2)!)?.group(1)?.toLowerCase();
+      final recipient = d.group(1)!.contains('direction="recipient"');
+      final next = switch (s) {
+        'confirmed' => BlfState.busy,
+        'early' ||
+        'trying' ||
+        'proceeding' => recipient ? BlfState.ringing : BlfState.busy,
+        _ => null,
+      };
+      if (next == null) continue;
+      if (state == BlfState.idle || next == BlfState.busy) {
+        state = next;
+        remote = RegExp(
+          r'<(?:\w+:)?identity[^>]*>([^<]+)<',
+        ).firstMatch(d.group(2)!)?.group(1)?.trim();
+      }
+    }
+    final subState = (msg.header('Subscription-State') ?? '').toLowerCase();
+    if (subState.startsWith('terminated')) {
+      w.refresh?.cancel();
+      if (identical(_watches[w.target], w)) {
+        _watches.remove(w.target);
+        final acc = _account;
+        // The server let it lapse: start again.
+        if (acc != null && !subState.contains('noresource')) {
+          watch(w.target, expires: w.expires);
+        }
+      }
+      _setBlf(w, BlfState.unknown);
+      return true;
+    }
+    _setBlf(w, state, remote: remote);
+    return true;
+  }
+
+  void _setBlf(_BlfWatch w, BlfState state, {String? remote}) {
+    final status = BlfStatus(target: w.target, state: state, remote: remote);
+    final was = w.status;
+    w.status = status;
+    if (was?.state == state && was?.remote == remote) return;
+    _log('blf: ${w.target} ${state.name}${remote == null ? '' : ' ($remote)'}');
+    if (!_blfCtl.isClosed) _blfCtl.add(status);
+  }
+
   Future<void> answer(
     String callId, {
     VideoEncoder? videoEncoder,
@@ -772,6 +988,10 @@ class SipUserAgent {
       _onRegisterResponse(msg);
       return;
     }
+    if (cseqMethod == 'SUBSCRIBE') {
+      _onSubscribeResponse(msg);
+      return;
+    }
     if (callId == null) return;
     final ctx = _calls[callId];
     if (ctx == null) return;
@@ -908,6 +1128,19 @@ class SipUserAgent {
         );
         return;
       case 'NOTIFY':
+        final event = (msg.header('Event') ?? msg.header('o') ?? '')
+            .trim()
+            .toLowerCase();
+        if (event.startsWith('dialog')) {
+          final known = _watchByCallId(msg.callId) != null;
+          _send(
+            known
+                ? _buildResponseFor(msg, 200, 'OK')
+                : _buildResponseFor(msg, 481, 'Subscription Does Not Exist'),
+          );
+          if (known) _onDialogNotify(msg);
+          return;
+        }
         _send(_buildResponseFor(msg, 200, 'OK'));
         _onReferNotify(msg);
         return;
@@ -2050,4 +2283,26 @@ class _Retransmitter {
     _retransmitTimer?.cancel();
     _timeoutTimer?.cancel();
   }
+}
+
+/// One [SipUserAgent.watch] subscription.
+class _BlfWatch {
+  _BlfWatch({
+    required this.target,
+    required this.callId,
+    required this.fromTag,
+    required this.expires,
+  });
+
+  final String target;
+  final String callId;
+  final String fromTag;
+  final int expires;
+  int cseq = 0;
+  String? toTag;
+  String? remoteContact;
+  String? lastRequestUri;
+  int authAttempts = 0;
+  Timer? refresh;
+  BlfStatus? status;
 }
