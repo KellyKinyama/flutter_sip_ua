@@ -997,6 +997,15 @@ class SipUserAgent {
     if (ctx == null) return;
 
     if (cseqMethod == 'INVITE') {
+      final cseq = msg.cseqNumber;
+      if (code >= 300 && cseq != null && cseq != ctx.cseq) {
+        // A retransmitted final response to an INVITE already replaced
+        // (e.g. the 407 before our authenticated retry): ACK it again and
+        // nothing else (RFC 3261 §17.1.1.2). Retrying would send a second
+        // INVITE for the same call.
+        _ackStale(ctx, msg, cseq);
+        return;
+      }
       if (msg.toTag != null) ctx.remoteTag = msg.toTag;
       if (code >= 100 && code < 200) {
         if (code != 100) {
@@ -1726,6 +1735,28 @@ class SipUserAgent {
       extra: extra,
     );
     _send(resp);
+  }
+
+  /// ACK for a retransmitted non-2xx final response to an earlier INVITE
+  /// of [ctx]: same branch and CSeq as that INVITE.
+  void _ackStale(_CallContext ctx, SipMessage resp, int cseq) {
+    final acc = _account;
+    final branch = _extractBranch(resp.header('Via') ?? '');
+    if (acc == null || branch == null) return;
+    _send(
+      _buildRequest(
+        method: 'ACK',
+        requestUri: ctx.call.remoteParty,
+        callId: ctx.call.id,
+        fromTag: ctx.localTag,
+        cseq: cseq,
+        branch: branch,
+        target: ctx.call.remoteParty,
+        account: acc,
+        toTag: resp.toTag,
+        toDialogUri: ctx.call.remoteParty,
+      ),
+    );
   }
 
   void _sendAck(_CallContext ctx, SipMessage resp) {
