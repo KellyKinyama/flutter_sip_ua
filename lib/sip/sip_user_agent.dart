@@ -356,15 +356,7 @@ class SipUserAgent {
     }
 
     final sdpSid = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final offeredCrypto = acc.srtp == SrtpMode.off
-        ? const <SdpCrypto>[]
-        : [
-            for (final (tag, suite) in [
-              (1, SrtpSuite.aesCm128HmacSha1_80),
-              (2, SrtpSuite.aesCm128HmacSha1_32),
-            ])
-              SdpCrypto(tag: tag, suite: suite, keys: SrtpKeyMaterial.random()),
-          ];
+    final offeredCrypto = _newOfferCrypto(acc);
     final secure = acc.srtp == SrtpMode.required;
     final body = video == null
         ? buildG711Offer(
@@ -809,6 +801,8 @@ class SipUserAgent {
                   rtcpPort: media.localRtcpPort,
                   sessionId: ctx.sdpSessionId,
                   sessionVersion: ctx.bumpSdpVersion(),
+                  crypto: ctx.offeredCrypto = _newOfferCrypto(acc),
+                  secure: acc.srtp == SrtpMode.required,
                 )
               : buildG711Answer(
                   username: acc.username,
@@ -837,6 +831,15 @@ class SipUserAgent {
             audioCrypto: [?ctx.localCrypto],
             audioSecure: ctx.audioProfile == sdpProfileSrtp,
           );
+
+    // An INVITE without an offer (late offer, e.g. click-to-dial through a
+    // B2BUA): our 200 is the offer and the answer comes in the ACK.
+    if (remoteAudio == null && video == null) {
+      ctx.answerInAck = true;
+      ctx.audioProfile = acc.srtp == SrtpMode.required
+          ? sdpProfileSrtp
+          : sdpProfileRtp;
+    }
 
     // RFC 4028: if the peer asked for timers, accept and choose refresher.
     final extra = <String, String>{};
@@ -1085,6 +1088,8 @@ class SipUserAgent {
         _onInboundInvite(msg);
         return;
       case 'ACK':
+        final ctx = _calls[msg.callId];
+        if (ctx != null && ctx.answerInAck) _onAckAnswer(ctx, msg);
         return;
       case 'BYE':
         _send(_buildResponseFor(msg, 200, 'OK'));
@@ -2000,6 +2005,44 @@ class SipUserAgent {
     );
   }
 
+  /// The answer to the offer in our 200 (late offer): starts media.
+  void _onAckAnswer(_CallContext ctx, SipMessage ack) {
+    ctx.answerInAck = false;
+    final remoteAudio = parseSdp(ack.body).audio;
+    if (remoteAudio == null || remoteAudio.port == 0) {
+      _log('media: the ACK refused our offer; no audio');
+      return;
+    }
+    ctx.negotiatedAudioCodec = remoteAudio.codec;
+    ctx.negotiatedDtmfPt = remoteAudio.telephoneEventPt;
+    ctx.negotiatedDtmfRange = remoteAudio.telephoneEventRange;
+    if (!_acceptAnswerCrypto(ctx, remoteAudio)) {
+      _log(
+        'srtp: the ACK has no a=crypto for our offer but SRTP is required; '
+        'hanging up',
+      );
+      hangup(ctx.call.id);
+      return;
+    }
+    final to = remoteAudio.toEndpoint();
+    _log('media: the ACK answered our offer: ${to.host}:${to.port}');
+    ctx.media?.start(to).catchError((Object e) {
+      _log('media: failed to start: $e');
+    });
+  }
+
+  /// SDES keys for an offer we make: none with SRTP off.
+  static List<SdpCrypto> _newOfferCrypto(SipAccount acc) =>
+      acc.srtp == SrtpMode.off
+      ? const <SdpCrypto>[]
+      : [
+          for (final (tag, suite) in [
+            (1, SrtpSuite.aesCm128HmacSha1_80),
+            (2, SrtpSuite.aesCm128HmacSha1_32),
+          ])
+            SdpCrypto(tag: tag, suite: suite, keys: SrtpKeyMaterial.random()),
+        ];
+
   /// Applies the answer to our SRTP offer. False when SRTP was required
   /// and the answer accepted none of our keys.
   bool _acceptAnswerCrypto(_CallContext ctx, SdpAudio answer) {
@@ -2223,6 +2266,9 @@ class _CallContext {
   /// SDES-SRTP: the `a=crypto` lines of our pending offer, then the pair
   /// in use (our key, the peer's key). Null keys mean plain RTP.
   List<SdpCrypto> offeredCrypto = const [];
+
+  /// We answered an INVITE without SDP with an offer; the ACK answers it.
+  bool answerInAck = false;
   SdpCrypto? localCrypto;
   SdpCrypto? remoteCrypto;
 
