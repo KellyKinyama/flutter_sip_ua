@@ -82,6 +82,7 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
   q.Connection? _conn;
   q.TlsClientDriver? _tls;
   String? _localHost;
+  int? _localPort;
   Timer? _timer;
   Timer? _keepAlive;
   Timer? _netWatch;
@@ -106,10 +107,16 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
   bool get isConnected => _connected;
   @override
   String get protocol => 'QUIC';
+
+  /// What the agent advertises (Via, Contact): where the connection was
+  /// made. It stays through [rebind], since the server reaches the phone
+  /// over the connection, not that address, and a Contact that changed
+  /// with the network would leave the registrar a second binding to fork
+  /// calls to.
   @override
   String get localHost => _localHost ?? '0.0.0.0';
   @override
-  int get localPort => _socket?.port ?? 0;
+  int get localPort => _localPort ?? _socket?.port ?? 0;
 
   @override
   Future<void> connect() async {
@@ -127,6 +134,7 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
           trustStore ??
           (verifyCertificate ? await q.loadSystemTrustStoreAsync() : null);
       _attach(await _bind(server));
+      _localPort = _socket!.port;
       _localHost = await _discoverLocalAddress(server);
 
       final dcid = _cid();
@@ -221,7 +229,6 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
     }
     _attach(socket);
     old?.close();
-    _localHost = await _discoverLocalAddress(_server!);
     _ping();
   }
 
@@ -286,6 +293,7 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
     _netWatch?.cancel();
     _socket?.close();
     _socket = null;
+    _localPort = null;
     _conn = null;
     _tls = null;
     _connected = false;
