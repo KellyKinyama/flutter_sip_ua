@@ -40,7 +40,7 @@ native dependency.
 | Language end-to-end | Dart + ~10M LOC C++ (libwebrtc) | Pure Dart |
 | Binary footprint | Tens of MB of native libs per ABI/platform | Kilobytes |
 | Native toolchain | NDK / CocoaPods / MSVC / depot_tools | None |
-| Web support | Browser's WebRTC (different impl) | Same Dart code |
+| Web support | Browser's WebRTC (different impl) | Same Dart SIP stack; media in the browser's own WebRTC |
 | Transports | WS / WSS only | WS / WSS / UDP / TCP / TLS / SIP over QUIC, QUIC datagrams |
 | Memory safety | C++ attack surface | Dart, memory-safe |
 | Debuggability | RTC_LOG + Chromium source | Set a breakpoint |
@@ -80,6 +80,20 @@ inherited from JsSIP. `flutter_sip_ua` ships:
 
 Today: G.711 audio, RTP/RTCP, jitter buffer, SIP REGISTER / INVITE / MESSAGE,
 RFC 2617 digest, WS/WSS/UDP/TCP/TLS, SIP over QUIC, optional QUIC datagrams.
+
+**In a browser** (the web build) the same `SipUserAgent` signals over
+WS/WSS, and a call's media is the browser's own `RTCPeerConnection`
+(`lib/sip/webrtc`): ICE, DTLS-SRTP, Opus or G.711, echo cancellation, the
+microphone, the far end played out. Its SDP goes into SIP whole (no
+trickle). Calls out, answers (including INVITEs without SDP), hold and
+resume (re-offers both ways), mute, DTMF (`RTCDTMFSender`), and
+`webRtcStats(callId)` for call quality. `SipAccount.iceServers` gives it
+STUN/TURN servers (TURN REST credentials). The other end must speak
+WebRTC: a PBX that terminates it (dart-pbx with `srtp: dtls` on the
+browser's extension) or another WebRTC client; an offer of plain RTP is
+refused with 488. Audio only on web so far. Tested end to end against
+dart-pbx in headless Chrome/Edge (dart_pabx
+`interop/flutter_sip_ua/test/web_interop_test.dart`).
 
 Planned (pure-Dart parity with `dart-webrtc`): ICE / STUN / TURN, DTLS-SRTP,
 Opus, video codecs (VP8 / H.264), data channels, AEC / AGC.

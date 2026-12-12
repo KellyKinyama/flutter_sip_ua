@@ -25,6 +25,12 @@ const String sdpProfileRoq = 'QUIC/RTP/AVP';
 /// The `m=` profile is RTP over QUIC.
 bool isRoqProfile(String profile) => profile.startsWith('QUIC/RTP/');
 
+/// WebRTC's profile (RFC 5764, RFC 8843): what a browser sends and takes.
+const String sdpProfileWebRtc = 'UDP/TLS/RTP/SAVPF';
+
+/// The `m=` profile is DTLS-SRTP (`UDP/TLS/RTP/SAVP[F]`, `TCP/TLS/...`).
+bool isWebRtcProfile(String profile) => profile.contains('/TLS/RTP/');
+
 /// What a RoQ `m=` of ours says: we connect (RFC 4145 `setup`), on a new
 /// connection (the first stream) or the same one ([existing]: video), RTCP
 /// muxed, and the certificate we present ([fingerprint], RFC 8122), which

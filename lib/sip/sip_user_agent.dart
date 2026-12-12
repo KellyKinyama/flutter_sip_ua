@@ -33,6 +33,9 @@ import 'srtp/srtp.dart' show SrtpSession;
 import 'transport.dart';
 import 'video/video_codec.dart';
 import 'video/video_session_platform.dart';
+import 'webrtc/webrtc_media.dart';
+
+export 'webrtc/ice_server.dart';
 
 /// User-visible registration state.
 enum RegistrationState { unregistered, registering, registered, failed }
@@ -104,6 +107,7 @@ class SipAccount {
     this.minSE = 90,
     this.srtp = SrtpMode.off,
     this.rtpOverQuic = true,
+    this.iceServers = const [],
   });
 
   final String username;
@@ -132,6 +136,11 @@ class SipAccount {
   /// connection to the PBX's media port, which survives network changes.
   /// Offers that come as RTP over QUIC are always accepted.
   final bool rtpOverQuic;
+
+  /// STUN and TURN servers for calls in a browser (the web build's
+  /// WebRTC media), e.g. the PBX's own TURN relay for networks that block
+  /// UDP. Native builds don't use them.
+  final List<IceServer> iceServers;
 
   String get aor => 'sip:$username@$domain';
 
@@ -379,14 +388,8 @@ class SipUserAgent {
     final acc = _account;
     final tx = _transport;
     if (acc == null || tx == null || !tx.isConnected) return null;
-    if (isWeb) {
-      _log(
-        'makeCall: rejected — RTP media (UDP) is not supported on web. '
-        'Outgoing audio/video calls require a native build.',
-      );
-      return null;
-    }
     final targetUri = _normaliseTarget(target, acc.domain);
+    if (isWeb) return _makeWebCall(acc, targetUri, withVideo: withVideo);
     final callId = _uuid.v4();
     final fromTag = _shortTag();
     final branch = _branch();
@@ -497,6 +500,8 @@ class SipUserAgent {
   /// Toggle whether mic input is dropped on the wire for [callId]. Returns
   /// the new muted state, or `null` if the call isn't active.
   bool? setMuted(String callId, bool muted) {
+    final webrtc = _calls[callId]?.webrtc;
+    if (webrtc != null) return webrtc.muted = muted;
     final media = _calls[callId]?.media;
     if (media == null) return null;
     media.muted = muted;
@@ -505,7 +510,14 @@ class SipUserAgent {
 
   /// Convenience: returns whether [callId] is currently muted, or `null`
   /// if the call has no active media.
-  bool? isMuted(String callId) => _calls[callId]?.media?.muted;
+  bool? isMuted(String callId) =>
+      _calls[callId]?.media?.muted ?? _calls[callId]?.webrtc?.muted;
+
+  /// A browser call's media counters ([WebRtcMedia.stats]: packets each
+  /// way, loss, audio energy, codec, connection state); `null` for native
+  /// calls and unknown ones.
+  Future<Map<String, Object?>?> webRtcStats(String callId) async =>
+      _calls[callId]?.webrtc?.stats();
 
   /// Place [callId] on hold (or resume it). Sends a re-INVITE with
   /// `a=sendonly` (hold) or `a=sendrecv` (resume). The local mic is also
@@ -521,6 +533,7 @@ class SipUserAgent {
     ctx.call.held = hold;
     final media = ctx.media;
     if (media != null) media.muted = hold;
+    ctx.webrtc?.muted = hold;
     _sendReinvite(ctx);
     _emitCall(ctx.call);
     return ctx.held;
@@ -827,13 +840,7 @@ class SipUserAgent {
     if (ctx == null || ctx.call.state != CallState.incomingRinging) return;
     final acc = _account;
     if (acc == null) return;
-    if (isWeb) {
-      _log(
-        'answer: rejected — RTP media (UDP) is not supported on web. '
-        'Answering audio/video calls requires a native build.',
-      );
-      return;
-    }
+    if (isWeb) return _answerWeb(ctx, acc);
 
     // Bind RTP socket and parse the peer's offer so we know where to send.
     final media = MediaSession(
@@ -966,6 +973,10 @@ class SipUserAgent {
   }) async {
     final ctx = _calls[callId];
     if (ctx == null || ctx.call.state != CallState.active) return;
+    if (ctx.webrtc case final webrtc?) {
+      await webrtc.sendDtmf(digit, duration: duration);
+      return;
+    }
     final media = ctx.media;
     if (media == null) return;
     try {
@@ -1104,7 +1115,13 @@ class SipUserAgent {
         final wasRefresh = ctx.call.state == CallState.active;
         ctx.call.state = CallState.active;
         _emitCall(ctx.call);
-        if (!wasRefresh) {
+        if (!wasRefresh && ctx.webrtc != null) {
+          _armSessionTimers(ctx);
+          ctx.webrtc!.setAnswer(msg.body).catchError((Object e) {
+            _log('webrtc: the answer was refused: $e');
+            hangup(ctx.call.id);
+          });
+        } else if (!wasRefresh) {
           _armSessionTimers(ctx);
           // Start mic + RTP from the peer's answer SDP.
           final answer = parseSdp(msg.body);
@@ -1260,6 +1277,10 @@ class SipUserAgent {
     final existing = _calls[callId];
     if (existing != null && existing.call.state == CallState.active) {
       _absorbSessionExpiresFromRequest(existing, msg);
+      if (existing.webrtc case final webrtc?) {
+        unawaited(_onWebReoffer(existing, webrtc, msg));
+        return;
+      }
 
       // Detect peer-initiated hold/resume from the offer's media direction.
       // RFC 3264 §8.4: peer's `a=sendonly` / `a=inactive` puts us on hold.
@@ -1342,11 +1363,30 @@ class SipUserAgent {
     // SDES-SRTP: take the first offered key we support; refuse offers we
     // can't satisfy before ringing.
     final offeredAudio = parseSdpAudio(msg.body);
-    final srtpMode = acc?.srtp ?? SrtpMode.off;
+    if (isWeb &&
+        offeredAudio != null &&
+        !isWebRtcProfile(offeredAudio.profile)) {
+      _log(
+        'webrtc: 488 for an ${offeredAudio.profile} offer: a browser takes '
+        'WebRTC (DTLS-SRTP) media only (srtp: dtls at the PBX)',
+      );
+      _send(
+        _buildResponseFor(
+          msg,
+          488,
+          'Not Acceptable Here',
+          addToTag: _shortTag(),
+        ),
+      );
+      return;
+    }
+    // A browser's media is keyed by DTLS in its peer connection, not SDES.
+    final srtpMode = isWeb ? SrtpMode.off : acc?.srtp ?? SrtpMode.off;
     final remoteCrypto = srtpMode == SrtpMode.off
         ? null
         : offeredAudio?.crypto.firstOrNull;
-    if (offeredAudio != null &&
+    if (!isWeb &&
+        offeredAudio != null &&
         remoteCrypto == null &&
         (offeredAudio.profile.contains('SAVP') ||
             srtpMode == SrtpMode.required)) {
@@ -1995,10 +2035,193 @@ class SipUserAgent {
 
   int _nextCseq() => DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
 
+  /// [makeCall] in a browser: the offer is its peer connection's (ICE,
+  /// DTLS-SRTP), and so is the media.
+  Future<SipCall?> _makeWebCall(
+    SipAccount acc,
+    String targetUri, {
+    required bool withVideo,
+  }) async {
+    if (withVideo) {
+      _log('makeCall: video is not supported on web yet; audio only');
+    }
+    final webrtc = WebRtcMedia(iceServers: acc.iceServers);
+    final String body;
+    try {
+      body = await webrtc.createOffer();
+    } catch (e) {
+      _log('makeCall: no WebRTC offer (microphone allowed?): $e');
+      await webrtc.close();
+      return null;
+    }
+    final tx = _transport;
+    if (tx == null || !tx.isConnected) {
+      await webrtc.close();
+      return null;
+    }
+    final callId = _uuid.v4();
+    final fromTag = _shortTag();
+    final branch = _branch();
+    final cseq = _nextCseq();
+    final invite = _buildRequest(
+      method: 'INVITE',
+      requestUri: targetUri,
+      callId: callId,
+      fromTag: fromTag,
+      cseq: cseq,
+      branch: branch,
+      target: targetUri,
+      account: acc,
+      extra: {
+        'Content-Type': 'application/sdp',
+        'Supported': 'timer',
+        'Session-Expires': '${acc.sessionExpires};refresher=uac',
+        'Min-SE': '${acc.minSE}',
+      },
+      body: body,
+    );
+    final ctx = _CallContext(
+      call: SipCall(
+        id: callId,
+        remoteParty: targetUri,
+        outgoing: true,
+        state: CallState.outgoingRinging,
+        startedAt: DateTime.now(),
+      ),
+      localTag: fromTag,
+      cseq: cseq,
+      lastInvite: invite,
+      branch: branch,
+      proposedSE: acc.sessionExpires,
+      minSE: acc.minSE,
+    );
+    ctx.webrtc = webrtc;
+    ctx.audioProfile = sdpProfileWebRtc;
+    _calls[callId] = ctx;
+    _emitCall(ctx.call);
+    _send(invite);
+    return ctx.call;
+  }
+
+  /// [answer] in a browser: the peer connection answers the offer (or,
+  /// for an INVITE without one, offers; the ACK answers).
+  Future<void> _answerWeb(_CallContext ctx, SipAccount acc) async {
+    final webrtc = ctx.webrtc = WebRtcMedia(iceServers: acc.iceServers);
+    final offer = ctx.lastInvite.body;
+    final String sdp;
+    try {
+      if (offer.trim().isEmpty) {
+        sdp = await webrtc.createOffer();
+        ctx.answerInAck = true;
+      } else {
+        sdp = await webrtc.answer(offer);
+      }
+    } catch (e) {
+      _log('answer: no WebRTC answer (microphone allowed?): $e');
+      if (ctx.webrtc == webrtc) ctx.webrtc = null;
+      await webrtc.close();
+      if (ctx.call.state == CallState.incomingRinging) {
+        _respondToInvite(ctx, code: 488, reason: 'Not Acceptable Here');
+        _markEnded(ctx);
+      }
+      return;
+    }
+    if (ctx.call.state != CallState.incomingRinging) {
+      // Cancelled while the browser was answering.
+      await webrtc.close();
+      return;
+    }
+    ctx.audioProfile = sdpProfileWebRtc;
+    final extra = <String, String>{};
+    if (ctx.proposedSE != null) {
+      ctx.refresher ??= 'uas';
+      extra['Require'] = 'timer';
+      extra['Session-Expires'] = '${ctx.proposedSE};refresher=${ctx.refresher}';
+    }
+    _respondToInvite(ctx, code: 200, reason: 'OK', sdp: sdp, extra: extra);
+    ctx.call.state = CallState.active;
+    _emitCall(ctx.call);
+    _armSessionTimers(ctx);
+  }
+
+  /// A re-INVITE on a browser call: the peer connection answers the
+  /// re-offer (hold, a transfer re-pointing media), or offers when the
+  /// re-INVITE has none.
+  Future<void> _onWebReoffer(
+    _CallContext ctx,
+    WebRtcMedia webrtc,
+    SipMessage msg,
+  ) async {
+    final offered = parseSdpAudio(msg.body);
+    if (offered != null) {
+      final peerHolds =
+          offered.direction == SdpDirection.sendonly ||
+          offered.direction == SdpDirection.inactive;
+      if (peerHolds != ctx.held) {
+        ctx.held = peerHolds;
+        ctx.call.held = peerHolds;
+        webrtc.muted = peerHolds;
+        _emitCall(ctx.call);
+      }
+    }
+    final String sdp;
+    try {
+      if (msg.body.trim().isEmpty) {
+        sdp = await webrtc.createOffer();
+        ctx.answerInAck = true;
+      } else {
+        sdp = await webrtc.answer(msg.body);
+      }
+    } catch (e) {
+      _log('webrtc: 488 for a re-offer the browser refused: $e');
+      _send(_buildResponseFor(msg, 488, 'Not Acceptable Here'));
+      return;
+    }
+    final extra = <String, String>{};
+    if (ctx.negotiatedSE != null) {
+      extra['Session-Expires'] =
+          '${ctx.negotiatedSE};refresher=${ctx.refresher ?? 'uac'}';
+      extra['Require'] = 'timer';
+    }
+    _send(
+      _buildResponseFor(
+        msg,
+        200,
+        'OK',
+        addToTag: ctx.localTag,
+        sdp: sdp,
+        extra: extra,
+      ),
+    );
+    ctx.lastInvite = msg;
+    _armSessionTimers(ctx);
+  }
+
+  /// Our re-offer on a browser call (hold, session refresh, an auth
+  /// retry): the SDP in effect, sending only while held. Unchanged, it
+  /// keeps its `o=` version (RFC 3264 §8); changed, the version goes up.
+  String _webReoffer(_CallContext ctx, WebRtcMedia webrtc) {
+    var sdp = webrtc.localSdp ?? '';
+    if (ctx.held) sdp = sdp.replaceAll('a=sendrecv', 'a=sendonly');
+    final o = RegExp(r'^o=(\S+) (\S+) (\d+) ', multiLine: true).firstMatch(sdp);
+    if (o == null) return sdp;
+    final rest = sdp.replaceFirst(o[0]!, '');
+    final theirs = int.parse(o[3]!);
+    final last = ctx.webOffer;
+    if (last == null) {
+      ctx.webVersion = theirs;
+    } else if (rest != last) {
+      ctx.webVersion = max(ctx.webVersion + 1, theirs);
+    }
+    ctx.webOffer = rest;
+    return sdp.replaceFirst(o[0]!, 'o=${o[1]} ${o[2]} ${ctx.webVersion} ');
+  }
+
   /// Hold-aware variant: uses the call's bound RTP port if available and
   /// flips `a=sendonly` while the call is on hold so the peer knows to
   /// stop sending audio.
   String _buildOfferSdpForCall(_CallContext ctx, SipAccount acc) {
+    if (ctx.webrtc case final webrtc?) return _webReoffer(ctx, webrtc);
     final media = ctx.media;
     final port = media?.localPort ?? 0;
     final rtcp = media?.localRtcpPort;
@@ -2145,6 +2368,17 @@ class SipUserAgent {
   /// The answer to the offer in our 200 (late offer): starts media.
   void _onAckAnswer(_CallContext ctx, SipMessage ack) {
     ctx.answerInAck = false;
+    if (ctx.webrtc case final webrtc?) {
+      if (ack.body.trim().isEmpty) {
+        _log('webrtc: the ACK has no answer to our offer; no audio');
+        return;
+      }
+      webrtc.setAnswer(ack.body).catchError((Object e) {
+        _log('webrtc: the answer in the ACK was refused: $e');
+        hangup(ctx.call.id);
+      });
+      return;
+    }
     final remoteAudio = parseSdp(ack.body).audio;
     if (remoteAudio == null || remoteAudio.port == 0) {
       _log('media: the ACK refused our offer; no audio');
@@ -2312,6 +2546,9 @@ class SipUserAgent {
 
   void _markEnded(_CallContext ctx) {
     ctx.cancelTimers();
+    final webrtc = ctx.webrtc;
+    ctx.webrtc = null;
+    if (webrtc != null) unawaited(webrtc.close());
     final media = ctx.media;
     ctx.media = null;
     if (media != null) {
@@ -2386,6 +2623,15 @@ class _CallContext {
   /// Optional video plane; only present when the call is negotiated with
   /// `m=video`.
   VideoSession? video;
+
+  /// The call's media in a browser (instead of [media]): its peer
+  /// connection, which writes and reads the SDP itself.
+  WebRtcMedia? webrtc;
+
+  /// Our last browser re-offer without its `o=` line, and the version it
+  /// went with: an unchanged re-offer keeps it (RFC 3264 §8).
+  String? webOffer;
+  int webVersion = 0;
 
   /// True once a hold re-INVITE has been sent and 200-OK confirmed (or
   /// optimistically, while the re-INVITE is in flight).
