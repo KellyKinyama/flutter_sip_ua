@@ -88,6 +88,9 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
   Timer? _netWatch;
   String? _netSnapshot;
   Future<void>? _rebinding;
+
+  @override
+  void Function()? onRebound;
   Completer<void>? _ready;
   var _connected = false;
   var _closed = false;
@@ -230,6 +233,7 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
     _attach(socket);
     old?.close();
     _ping();
+    onRebound?.call();
   }
 
   Future<void> _safeRebind() async {

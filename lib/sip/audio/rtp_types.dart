@@ -30,6 +30,8 @@ class RtpEndpoint {
     required this.codec,
     int? rtcpPort,
     this.telephoneEventPt,
+    this.roq = false,
+    this.roqFingerprint,
   }) : rtcpPort = rtcpPort ?? port + 1;
 
   final String host;
@@ -41,6 +43,15 @@ class RtpEndpoint {
 
   /// PT to use for RFC 4733 DTMF, if the peer offered it.
   final int? telephoneEventPt;
+
+  /// RTP over QUIC (`QUIC/RTP/AVP`, draft-ietf-avtcore-rtp-over-quic-14):
+  /// [host]:[port] is the peer's QUIC server, RTP and RTCP go in one
+  /// connection to it.
+  final bool roq;
+
+  /// The server certificate's `a=fingerprint` (`sha-256 AB:CD:...`),
+  /// which the connection pins.
+  final String? roqFingerprint;
 }
 
 /// Direction tag for [RtpPacketTap].

@@ -103,6 +103,7 @@ class SipAccount {
     this.sessionExpires = 1800,
     this.minSE = 90,
     this.srtp = SrtpMode.off,
+    this.rtpOverQuic = true,
   });
 
   final String username;
@@ -125,6 +126,12 @@ class SipAccount {
 
   /// Whether audio uses SDES-SRTP. Video is always plain RTP.
   final SrtpMode srtp;
+
+  /// With SIP over QUIC (`transport=quic`), offer audio as RTP over QUIC
+  /// too (`QUIC/RTP/AVP`, draft-ietf-avtcore-rtp-over-quic-14): one QUIC
+  /// connection to the PBX's media port, which survives network changes.
+  /// Offers that come as RTP over QUIC are always accepted.
+  final bool rtpOverQuic;
 
   String get aor => 'sip:$username@$domain';
 
@@ -278,6 +285,12 @@ class SipUserAgent {
     final transport = SipTransport.forUri(account.serverUri);
     _transport = transport;
     _stateSub = transport.state.listen(_onTransportState);
+    if (transport is NetworkAwareTransport) {
+      // The transport noticed a network change by itself: media follows.
+      (transport as NetworkAwareTransport).onRebound = () {
+        unawaited(_mediaNetworkChanged());
+      };
+    }
     _msgSub = transport.messages.listen(_onMessage);
     await transport.connect();
     _register(expires: _registrationExpires);
@@ -290,9 +303,27 @@ class SipUserAgent {
   Future<void> networkChanged() async {
     final tx = _transport;
     if (tx is NetworkAwareTransport) {
+      // Media follows through [NetworkAwareTransport.onRebound].
       await (tx as NetworkAwareTransport).rebind();
+    } else {
+      await _mediaNetworkChanged();
     }
   }
+
+  /// RTP over QUIC calls move their media connection to the new network.
+  Future<void> _mediaNetworkChanged() async {
+    for (final ctx in _calls.values.toList()) {
+      try {
+        await ctx.media?.rebindNetwork();
+      } catch (e) {
+        _log('media: rebind after a network change failed: $e');
+      }
+    }
+  }
+
+  /// Offer RTP over QUIC: the account wants it and signalling is QUIC.
+  bool _roqFor(SipAccount acc) =>
+      acc.rtpOverQuic && _transport?.protocol == 'QUIC';
 
   Future<void> stop() async {
     _registerTimer?.cancel();
@@ -367,8 +398,10 @@ class SipUserAgent {
     }
 
     final sdpSid = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final offeredCrypto = _newOfferCrypto(acc);
-    final secure = acc.srtp == SrtpMode.required;
+    // RTP over QUIC is audio only; QUIC encrypts it (no SDES keys).
+    final roq = video == null && _roqFor(acc);
+    final offeredCrypto = roq ? const <SdpCrypto>[] : _newOfferCrypto(acc);
+    final secure = !roq && acc.srtp == SrtpMode.required;
     final body = video == null
         ? buildG711Offer(
             username: acc.username,
@@ -379,6 +412,7 @@ class SipUserAgent {
             sessionVersion: sdpSid,
             crypto: offeredCrypto,
             secure: secure,
+            roq: roq,
           )
         : buildAvOffer(
             username: acc.username,
@@ -431,7 +465,11 @@ class SipUserAgent {
     ctx.media = media;
     ctx.video = video;
     ctx.offeredCrypto = offeredCrypto;
-    ctx.audioProfile = secure ? sdpProfileSrtp : sdpProfileRtp;
+    ctx.audioProfile = roq
+        ? sdpProfileRoq
+        : secure
+        ? sdpProfileSrtp
+        : sdpProfileRtp;
     _calls[callId] = ctx;
     _emitCall(ctx.call);
     _send(invite);
@@ -812,8 +850,11 @@ class SipUserAgent {
                   rtcpPort: media.localRtcpPort,
                   sessionId: ctx.sdpSessionId,
                   sessionVersion: ctx.bumpSdpVersion(),
-                  crypto: ctx.offeredCrypto = _newOfferCrypto(acc),
-                  secure: acc.srtp == SrtpMode.required,
+                  crypto: ctx.offeredCrypto = _roqFor(acc)
+                      ? const <SdpCrypto>[]
+                      : _newOfferCrypto(acc),
+                  secure: !_roqFor(acc) && acc.srtp == SrtpMode.required,
+                  roq: _roqFor(acc),
                 )
               : buildG711Answer(
                   username: acc.username,
@@ -847,7 +888,9 @@ class SipUserAgent {
     // B2BUA): our 200 is the offer and the answer comes in the ACK.
     if (remoteAudio == null && video == null) {
       ctx.answerInAck = true;
-      ctx.audioProfile = acc.srtp == SrtpMode.required
+      ctx.audioProfile = _roqFor(acc)
+          ? sdpProfileRoq
+          : acc.srtp == SrtpMode.required
           ? sdpProfileSrtp
           : sdpProfileRtp;
     }
@@ -1078,6 +1121,12 @@ class SipUserAgent {
       } else if (code == 422) {
         // Session Interval Too Small — bump Min-SE and resend INVITE.
         _retryInviteWith422(ctx, msg);
+      } else if (code == 488 &&
+          isRoqProfile(ctx.audioProfile) &&
+          ctx.call.state == CallState.outgoingRinging) {
+        // The far end can't take RTP over QUIC (e.g. a PBX relaying media
+        // directly): offer plain RTP once.
+        _retryInviteWithoutRoq(ctx, msg);
       } else {
         _markEnded(ctx);
       }
@@ -1504,6 +1553,41 @@ class SipUserAgent {
     _send(invite);
   }
 
+  void _retryInviteWithoutRoq(_CallContext ctx, SipMessage resp) {
+    final acc = _account;
+    if (acc == null) return;
+    _log('roq: 488 for RTP over QUIC; offering RTP');
+    _sendAck(ctx, resp);
+    final secure = acc.srtp == SrtpMode.required;
+    ctx
+      ..audioProfile = secure ? sdpProfileSrtp : sdpProfileRtp
+      ..offeredCrypto = _newOfferCrypto(acc);
+    final newCseq = _nextCseq();
+    final newBranch = _branch();
+    final invite = _buildRequest(
+      method: 'INVITE',
+      requestUri: ctx.call.remoteParty,
+      callId: ctx.call.id,
+      fromTag: ctx.localTag,
+      cseq: newCseq,
+      branch: newBranch,
+      target: ctx.call.remoteParty,
+      account: acc,
+      extra: {
+        'Content-Type': 'application/sdp',
+        'Supported': 'timer',
+        'Session-Expires':
+            '${ctx.proposedSE ?? acc.sessionExpires};refresher=uac',
+        'Min-SE': '${ctx.minSE ?? acc.minSE}',
+      },
+      body: _buildOfferSdpForCall(ctx, acc),
+    );
+    ctx.cseq = newCseq;
+    ctx.branch = newBranch;
+    ctx.lastInvite = invite;
+    _send(invite);
+  }
+
   // ===========================================================================
   // REGISTER
   // ===========================================================================
@@ -1918,6 +2002,7 @@ class SipUserAgent {
         null => ctx.offeredCrypto,
       },
       secure: ctx.audioProfile == sdpProfileSrtp,
+      roq: isRoqProfile(ctx.audioProfile),
     );
   }
 

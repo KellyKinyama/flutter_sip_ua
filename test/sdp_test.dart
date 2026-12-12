@@ -238,4 +238,70 @@ a=recvonly
       },
     );
   });
+
+  group('RTP over QUIC SDP', () {
+    const fp =
+        'sha-256 6B:8B:22:0C:44:1E:E1:D8:D9:2B:0F:0C:6E:6E:9D:0E:'
+        '2A:6B:73:44:2E:D3:62:5E:12:76:0B:5D:A7:13:0D:EE';
+
+    test('an offer dials: port 9, QUIC/RTP/AVP, setup:active, no keys', () {
+      final sdp = buildG711Offer(
+        username: '6001',
+        localHost: '10.0.0.5',
+        localPort: 40000,
+        rtcpPort: 40001,
+        roq: true,
+      );
+      expect(sdp, contains('m=audio 9 QUIC/RTP/AVP 0 8 101\r\n'));
+      expect(sdp, contains('a=setup:active\r\n'));
+      expect(sdp, contains('a=connection:new\r\n'));
+      expect(sdp, contains('a=rtcp-mux\r\n'));
+      expect(sdp, isNot(contains('a=rtcp:')));
+      expect(sdp, isNot(contains('a=crypto')));
+    });
+
+    test("the PBX's answer gives the server and its fingerprint", () {
+      const answer =
+          'v=0\r\no=pbx 1 1 IN IP4 203.0.113.5\r\ns=-\r\n'
+          'c=IN IP4 203.0.113.5\r\nt=0 0\r\n'
+          'm=audio 20000 QUIC/RTP/AVP 0 101\r\n'
+          'a=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n'
+          'a=setup:passive\r\na=connection:new\r\n'
+          'a=fingerprint:$fp\r\na=rtcp-mux\r\n';
+      final audio = parseSdpAudio(answer)!;
+      expect(audio.profile, sdpProfileRoq);
+      expect(audio.fingerprint, fp);
+      final to = audio.toEndpoint();
+      expect(to.roq, isTrue);
+      expect(to.roqFingerprint, fp);
+      expect((to.host, to.port), ('203.0.113.5', 20000));
+    });
+
+    test('an answer to a RoQ offer dials too', () {
+      final offer = parseSdpAudio(
+        'v=0\r\no=pbx 1 1 IN IP4 203.0.113.5\r\ns=-\r\n'
+        'c=IN IP4 203.0.113.5\r\nt=0 0\r\n'
+        'm=audio 20000 QUIC/RTP/AVP 8\r\na=setup:passive\r\n'
+        'a=fingerprint:$fp\r\n',
+      )!;
+      final sdp = buildG711Answer(
+        username: '6001',
+        localHost: '10.0.0.5',
+        localPort: 40000,
+        rtcpPort: 40001,
+        remoteOffer: offer,
+      );
+      expect(sdp, contains('m=audio 9 QUIC/RTP/AVP 8\r\n'));
+      expect(sdp, contains('a=setup:active\r\n'));
+      expect(sdp, isNot(contains('a=rtcp:')));
+    });
+
+    test('plain RTP endpoints are not RoQ', () {
+      final audio = parseSdpAudio(
+        'v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\n'
+        't=0 0\r\nm=audio 4000 RTP/AVP 0\r\n',
+      )!;
+      expect(audio.toEndpoint().roq, isFalse);
+    });
+  });
 }

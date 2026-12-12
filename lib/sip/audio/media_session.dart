@@ -19,6 +19,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dart_quiche/roq.dart';
 import 'package:record/record.dart';
 
 import '../srtp/srtp.dart';
@@ -71,6 +72,14 @@ class MediaSession {
 
   RawDatagramSocket? _socket;
   RawDatagramSocket? _rtcpSocket;
+
+  /// RTP over QUIC to the peer, when its SDP was `QUIC/RTP/AVP`: the RTP
+  /// socket carries the QUIC connection, and RTP and RTCP go inside it.
+  RoqSession? _roq;
+  String _bindAddress = '0.0.0.0';
+
+  /// The RTP over QUIC connection is up (media flows), when used.
+  bool get roqConnected => _roq?.connected ?? false;
 
   // Back-to-back sends (several frames per mic chunk, DTMF end packets)
   // are queued instead of lost; see [UdpSendQueue].
@@ -183,6 +192,7 @@ class MediaSession {
   /// next odd port if available; otherwise on whatever port the OS gives.
   Future<int> bindLocalPort({String bindAddress = '0.0.0.0'}) async {
     if (_socket != null) return _socket!.port;
+    _bindAddress = bindAddress;
     final addr = InternetAddress(bindAddress);
 
     // Try to grab an even RTP port whose +1 is free, retrying a handful
@@ -239,6 +249,7 @@ class MediaSession {
       _remoteAddr = list.first;
     }
     _remoteRtcpAddr = _remoteAddr;
+    if (remote.roq) _startRoq(remote);
 
     _state = RtpState(
       // RFC 3550 §8.1: SSRC must be random; §5.1: initial seq must be random
@@ -338,10 +349,23 @@ class MediaSession {
       }
       addr = list.first;
     }
+    final roq = _roq;
+    final sameServer =
+        remote.roq &&
+        roq != null &&
+        roq.peer != null &&
+        addr == _remoteAddr &&
+        remote.port == _remote?.port;
     _remote = remote;
     _signalled = remote;
     _remoteAddr = addr;
     _remoteRtcpAddr = addr;
+    if (!sameServer) {
+      // A new RoQ server, or none: the old connection is done.
+      roq?.close();
+      _roq = null;
+      if (remote.roq) _startRoq(remote);
+    }
     if (remote.codec != _codec) {
       _codec = remote.codec;
       _state = RtpState(
@@ -357,6 +381,61 @@ class MediaSession {
         ? null
         : (address: latched.address, port: latched.port, ssrc: ssrc);
     _markNextPacket = true;
+  }
+
+  void _startRoq(RtpEndpoint remote) {
+    final pin = remote.roqFingerprint == null
+        ? null
+        : roqFingerprintDigest(remote.roqFingerprint!);
+    if (pin == null) {
+      _packetTap?.call(
+        RtpFlow.rtpOut,
+        'roq ERROR: no usable a=fingerprint for ${remote.host}:${remote.port}',
+      );
+      throw StateError('RTP over QUIC needs a SHA-256 a=fingerprint');
+    }
+    final roq = _roq = RoqSession.client(
+      server: (address: _remoteAddr!, port: remote.port),
+      send: (d, a, p) => _rtpOut?.send(d, a, p),
+      pinnedCertSha256: pin,
+    );
+    roq
+      ..onPacket = ((_, p) => _onRoqPacket(p))
+      ..onConnected = () {
+        _packetTap?.call(
+          RtpFlow.rtpOut,
+          'roq CONNECTED ${remote.host}:${remote.port}',
+        );
+      }
+      ..onClosed = (why) {
+        _packetTap?.call(RtpFlow.rtpOut, 'roq CLOSED: $why');
+      }
+      ..start();
+  }
+
+  /// Moves RTP over QUIC to a new socket after the device's network
+  /// changed: the server follows the connection to its new address
+  /// (RFC 9000 §9), so the call's audio carries on. No-op for plain RTP,
+  /// whose peer latches onto the new source by itself.
+  Future<void> rebindNetwork() async {
+    final roq = _roq;
+    final old = _socket;
+    if (roq == null || old == null) return;
+    final socket = await RawDatagramSocket.bind(
+      InternetAddress(_bindAddress),
+      0,
+    );
+    if (!identical(_socket, old)) {
+      socket.close();
+      return;
+    }
+    await _socketSub?.cancel();
+    _rtpOut?.clear();
+    _socket = socket;
+    _rtpOut = UdpSendQueue(socket);
+    _socketSub = socket.listen(_onSocketEvent);
+    old.close();
+    roq.pathChanged();
   }
 
   /// Stop mic capture and close the RTP/RTCP sockets, sending RTCP BYE.
@@ -390,6 +469,9 @@ class MediaSession {
     try {
       _sendRtcpBye();
     } catch (_) {}
+
+    _roq?.close();
+    _roq = null;
 
     await _rtcpSub?.cancel();
     _rtcpSub = null;
@@ -476,6 +558,29 @@ class MediaSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
+    final roq = _roq;
+    if (roq != null) {
+      roq.receive(dg.data, dg.address, dg.port);
+      return;
+    }
+    _onRtp(dg.data, dg.address, dg.port);
+  }
+
+  /// A packet from the RoQ connection: RTCP (RFC 5761 packet types) or
+  /// RTP.
+  void _onRoqPacket(Uint8List p) {
+    final addr = _remoteAddr;
+    final remote = _remote;
+    if (addr == null || remote == null) return;
+    if (p.length >= 8 && p[1] >= 192 && p[1] <= 223) {
+      _onRtcp(p);
+    } else {
+      _onRtp(p, addr, remote.port);
+    }
+  }
+
+  void _onRtp(Uint8List raw, InternetAddress from, int fromPort) {
+    final dg = (data: raw, address: from, port: fromPort);
     final data = _unprotect(dg.data, rtcp: false);
     if (data == null) return;
     final pkt = parseRtp(data);
@@ -495,7 +600,7 @@ class MediaSession {
     // Symmetric RTP: snap onto the actual source address/port observed for
     // the first valid inbound packet so NATs that rewrite the public port
     // are handled transparently (RFC 4961).
-    if (!_symmetricLocked) {
+    if (!_symmetricLocked && _roq == null) {
       _remoteAddr = dg.address;
       final r = _remote;
       if (r != null && dg.port != r.port) {
@@ -535,15 +640,22 @@ class MediaSession {
 
   void _sendRtp(Uint8List packet, InternetAddress addr, int port) {
     final s = srtp;
-    _rtpOut!.send(
-      s == null ? packet : s.outbound.protectRtp(packet),
-      addr,
-      port,
-    );
+    final out = s == null ? packet : s.outbound.protectRtp(packet);
+    final roq = _roq;
+    if (roq != null) {
+      roq.sendPacket(0, out);
+      return;
+    }
+    _rtpOut!.send(out, addr, port);
   }
 
   void _sendRtcp(Uint8List packet, InternetAddress addr) {
     final s = srtp;
+    final roq = _roq;
+    if (roq != null) {
+      roq.sendPacket(0, s == null ? packet : s.outbound.protectRtcp(packet));
+      return;
+    }
     _rtcpOut!.send(
       s == null ? packet : s.outbound.protectRtcp(packet),
       addr,
@@ -622,10 +734,14 @@ class MediaSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
-    final data = _unprotect(dg.data, rtcp: true);
+    _onRtcp(dg.data);
+  }
+
+  void _onRtcp(Uint8List raw) {
+    final data = _unprotect(raw, rtcp: true);
     if (data == null) return;
     final packets = parseRtcp(data);
-    _maybeTapRtcpInbound(packets, dg.data.length);
+    _maybeTapRtcpInbound(packets, raw.length);
     for (final p in packets) {
       if (p is RtcpSr) {
         final mid = ntpMiddle32(p.report.ntpSeconds, p.report.ntpFraction);

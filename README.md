@@ -61,6 +61,11 @@ inherited from JsSIP. `flutter_sip_ua` ships:
   the registration and calls. The transport rebinds by itself when the
   device's addresses change; apps with a connectivity listener can call
   `SipUserAgent.networkChanged()`.
+- **RTP over QUIC** (draft-ietf-avtcore-rtp-over-quic-14, `QUIC/RTP/AVP`)
+  with SIP over QUIC: the call's audio rides one QUIC connection to the
+  PBX's media port (its certificate pinned by the SDP fingerprint), which
+  survives network changes like the signalling does. On by default with
+  `transport=quic` (`SipAccount.rtpOverQuic`); a 488 falls back to RTP.
 - **RTP-over-QUIC datagrams** via `pure_dart_quic` — multiplexed,
   congestion-controlled, NAT/firewall-friendly.
 - A pluggable transport interface so **TCP**, **TLS**, **SCTP**, or

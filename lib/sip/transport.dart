@@ -43,6 +43,10 @@ enum TransportState { disconnected, connecting, connected }
 abstract interface class NetworkAwareTransport {
   /// Moves the connection to the device's current network.
   Future<void> rebind();
+
+  /// Called after every move to a new network ([rebind], or one the
+  /// transport noticed itself), so media can follow.
+  set onRebound(void Function()? callback);
 }
 
 abstract class SipTransport {

@@ -42,6 +42,10 @@ class MediaSession {
 
   Future<void> retarget(RtpEndpoint remote) async {}
 
+  Future<void> rebindNetwork() async {}
+
+  bool get roqConnected => false;
+
   Future<void> stop() async {}
 
   Future<void> sendDtmf(

@@ -17,6 +17,18 @@ const String sdpProfileRtp = 'RTP/AVP';
 /// Secure RTP profile (RFC 3711): only SRTP is acceptable.
 const String sdpProfileSrtp = 'RTP/SAVP';
 
+/// RTP over QUIC (draft-ietf-avtcore-rtp-over-quic-14, SDP per
+/// draft-dawkins-avtcore-sdp-rtp-quic): media in one QUIC connection,
+/// which this client always dials (`a=setup:active`, port 9).
+const String sdpProfileRoq = 'QUIC/RTP/AVP';
+
+/// The `m=` profile is RTP over QUIC.
+bool isRoqProfile(String profile) => profile.startsWith('QUIC/RTP/');
+
+/// What a RoQ `m=audio` of ours says: we connect (RFC 4145 `setup`), on
+/// a new connection, RTCP muxed.
+const _roqLines = ['a=setup:active', 'a=connection:new', 'a=rtcp-mux'];
+
 /// One SDES `a=crypto` attribute (RFC 4568): tag, suite and inline key.
 class SdpCrypto {
   const SdpCrypto({required this.tag, required this.suite, required this.keys});
@@ -65,6 +77,7 @@ class SdpAudio {
     this.telephoneEventRange,
     this.profile = sdpProfileRtp,
     this.crypto = const [],
+    this.fingerprint,
   });
 
   /// Connection address from `c=`.
@@ -96,6 +109,10 @@ class SdpAudio {
   /// Supported `a=crypto` attributes, in the peer's preference order.
   final List<SdpCrypto> crypto;
 
+  /// `a=fingerprint` (RFC 8122): with [sdpProfileRoq], the certificate of
+  /// the QUIC server at [host]:[port].
+  final String? fingerprint;
+
   /// Effective RTCP port (explicit if signalled, otherwise port + 1).
   int get effectiveRtcpPort => rtcpPort ?? (port + 1);
 
@@ -105,6 +122,8 @@ class SdpAudio {
     codec: codec,
     rtcpPort: effectiveRtcpPort,
     telephoneEventPt: telephoneEventPt,
+    roq: isRoqProfile(profile),
+    roqFingerprint: fingerprint,
   );
 }
 
@@ -112,7 +131,9 @@ class SdpAudio {
 ///
 /// Also advertises RFC 4733 `telephone-event` (DTMF) on PT 101 by default.
 /// [crypto] adds SDES `a=crypto` lines; [secure] uses `RTP/SAVP` (SRTP
-/// required) instead of `RTP/AVP` (SRTP optional).
+/// required) instead of `RTP/AVP` (SRTP optional). [roq] offers RTP over
+/// QUIC ([sdpProfileRoq]) instead: port 9 (we dial), no RTCP port, no
+/// keys (QUIC encrypts).
 ///
 /// [sessionId] / [sessionVersion] should be supplied (and version
 /// monotonically incremented) for re-INVITEs in the same dialog so the
@@ -131,6 +152,7 @@ String buildG711Offer({
   int? sessionVersion,
   List<SdpCrypto> crypto = const [],
   bool secure = false,
+  bool roq = false,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -148,14 +170,24 @@ String buildG711Offer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $localPort ${secure ? sdpProfileSrtp : sdpProfileRtp} $ptList',
+    'm=audio ${roq ? 9 : localPort} '
+        '${roq
+            ? sdpProfileRoq
+            : secure
+            ? sdpProfileSrtp
+            : sdpProfileRtp} '
+        '$ptList',
     for (final v in pts) 'a=rtpmap:${v.payloadType} ${v.rtpmap}/8000',
     if (telephoneEventPt != null) ...[
       'a=rtpmap:$telephoneEventPt telephone-event/8000',
       'a=fmtp:$telephoneEventPt $telephoneEventRange',
     ],
-    if (rtcpPort != null) 'a=rtcp:$rtcpPort',
-    for (final c in crypto) c.attribute,
+    if (roq)
+      ..._roqLines
+    else ...[
+      if (rtcpPort != null) 'a=rtcp:$rtcpPort',
+      for (final c in crypto) c.attribute,
+    ],
     'a=ptime:20',
     'a=${_directionToken(direction)}',
   ];
@@ -188,6 +220,7 @@ String buildG711Answer({
   final dtmfPt = remoteOffer.telephoneEventPt;
   final dtmfRange = remoteOffer.telephoneEventRange ?? '0-15';
   final ptNumbers = <int>[codec.payloadType, if (dtmfPt != null) dtmfPt];
+  final roq = isRoqProfile(remoteOffer.profile);
 
   final lines = <String>[
     'v=0',
@@ -195,14 +228,19 @@ String buildG711Answer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $localPort ${remoteOffer.profile} ${ptNumbers.join(' ')}',
+    'm=audio ${roq ? 9 : localPort} ${remoteOffer.profile} '
+        '${ptNumbers.join(' ')}',
     'a=rtpmap:${codec.payloadType} ${codec.rtpmap}/8000',
     if (dtmfPt != null) ...[
       'a=rtpmap:$dtmfPt telephone-event/8000',
       'a=fmtp:$dtmfPt $dtmfRange',
     ],
-    if (rtcpPort != null) 'a=rtcp:$rtcpPort',
-    ?crypto?.attribute,
+    if (roq)
+      ..._roqLines
+    else ...[
+      if (rtcpPort != null) 'a=rtcp:$rtcpPort',
+      ?crypto?.attribute,
+    ],
     'a=ptime:20',
     'a=${_directionToken(direction)}',
   ];
@@ -235,6 +273,8 @@ SdpAudio? parseSdpAudio(String sdp) {
   // fmtp parameters keyed by payload type (e.g. {101: '0-16'}).
   final fmtpByPt = <int, String>{};
   final crypto = <SdpCrypto>[];
+  String? fingerprint;
+  var inSession = true;
   // Track which payload types appear in m= and any rtpmap entries so we
   // can pick PCMU (0) or PCMA (8) deterministically.
   final ptInMedia = <int>[];
@@ -247,6 +287,7 @@ SdpAudio? parseSdpAudio(String sdp) {
     if (line.startsWith('c=') && !inAudio) {
       sessionConn = line;
     } else if (line.startsWith('m=')) {
+      inSession = false;
       inAudio = line.startsWith('m=audio');
       if (inAudio) {
         mLine = line;
@@ -274,6 +315,11 @@ SdpAudio? parseSdpAudio(String sdp) {
     } else if (inAudio && line.startsWith('a=crypto:')) {
       final c = SdpCrypto.tryParse(line);
       if (c != null) crypto.add(c);
+    } else if (line.startsWith('a=fingerprint:') && (inAudio || inSession)) {
+      // Media-level wins over session-level (RFC 8122 §5).
+      if (inAudio || fingerprint == null) {
+        fingerprint = line.substring('a=fingerprint:'.length).trim();
+      }
     } else if (inAudio && line.startsWith('a=rtcp:')) {
       // a=rtcp:<port> [<nettype> <addrtype> <addr>]
       final rest = line.substring('a=rtcp:'.length).trim();
@@ -354,6 +400,7 @@ SdpAudio? parseSdpAudio(String sdp) {
         : fmtpByPt[telephoneEventPt],
     profile: mParts[2],
     crypto: crypto,
+    fingerprint: fingerprint,
   );
 }
 
