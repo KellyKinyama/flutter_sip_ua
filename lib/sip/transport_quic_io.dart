@@ -232,6 +232,9 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
     }
     _attach(socket);
     old?.close();
+    // A connection ID the old address never used (RFC 9000 §9.5).
+    _conn?.switchPeerConnectionId();
+    _conn?.resetCongestionForNewPath();
     _ping();
     onRebound?.call();
   }
@@ -348,6 +351,10 @@ class SipQuicTransport implements SipTransport, NetworkAwareTransport {
       final ready = _ready;
       if (ready != null && !ready.isCompleted) ready.complete();
       _read(conn);
+      // Spare connection IDs for the server to switch to when it
+      // follows us (we keep one connection, so no routing by them).
+      conn.takeRetiredLocalConnectionIds();
+      conn.issueSpareConnectionIds(_cid);
     }
     _flush();
     if (conn.isDraining || conn.isClosing) return _lost();

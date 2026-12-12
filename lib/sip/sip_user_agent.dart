@@ -1995,17 +1995,6 @@ class SipUserAgent {
 
   int _nextCseq() => DateTime.now().millisecondsSinceEpoch & 0x3fffffff;
 
-  String _buildOfferSdp(SipAccount acc) {
-    // Backwards-compatible offer used when no MediaSession is bound
-    // (re-INVITE refresh paths). Real port/codec come from MediaSession
-    // when one exists.
-    return buildG711Offer(
-      username: acc.username,
-      localHost: _mediaLocalHost(),
-      localPort: 0,
-    );
-  }
-
   /// Hold-aware variant: uses the call's bound RTP port if available and
   /// flips `a=sendonly` while the call is on hold so the peer knows to
   /// stop sending audio.
