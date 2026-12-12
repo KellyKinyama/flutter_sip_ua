@@ -76,6 +76,14 @@ abstract class VideoEncoder {
   void close();
 }
 
+/// A [VideoEncoder] whose output rate can be steered: rate adaptation to
+/// what the network carries, e.g. RTP over QUIC's congestion control
+/// (draft-ietf-avtcore-rtp-over-quic-14 §8.2).
+abstract interface class RateAdaptiveEncoder {
+  /// Encode at about this many bits per second from now on.
+  set targetBitrate(int bitsPerSecond);
+}
+
 abstract class VideoDecoder {
   SdpVideoCodec get codec;
 

@@ -19,6 +19,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:dart_quiche/dart_quiche.dart'
+    show EcdsaCert, generateSelfSignedP256Cert;
 import 'package:dart_quiche/roq.dart';
 import 'package:record/record.dart';
 
@@ -80,6 +82,39 @@ class MediaSession {
 
   /// The RTP over QUIC connection is up (media flows), when used.
   bool get roqConnected => _roq?.connected ?? false;
+
+  /// This app's RoQ client certificate (self-signed, made once): the
+  /// PBX lets only its holder in, by the fingerprint in our SDP.
+  static final EcdsaCert _roqCert = generateSelfSignedP256Cert();
+
+  /// `a=fingerprint` of [_roqCert] (`sha-256 AB:CD:...`) for our SDP.
+  String get roqLocalFingerprint => roqFingerprint(_roqCert);
+
+  /// Other RTP sessions (video) on the RoQ connection, by flow.
+  final Map<int, void Function(Uint8List packet)> _roqFlows = {};
+
+  /// Carries another RTP session (video) on this call's RTP over QUIC
+  /// connection as flow [flowId]: its packets go to [onPacket], and the
+  /// function returned sends (false while the connection isn't up).
+  bool Function(Uint8List packet) attachRoqFlow(
+    int flowId,
+    void Function(Uint8List packet) onPacket,
+  ) {
+    _roqFlows[flowId] = onPacket;
+    return (p) => _roq?.sendPacket(flowId, p) ?? false;
+  }
+
+  /// Statistics of the RoQ connection (rate estimate, RTT, drops), for
+  /// rate adaptation; `null` without RoQ.
+  ({int? sendRateBps, Duration? rtt, int dropped})? get roqStats {
+    final roq = _roq;
+    if (roq == null) return null;
+    return (
+      sendRateBps: roq.sendRateEstimate,
+      rtt: roq.rtt,
+      dropped: roq.datagramsDropped,
+    );
+  }
 
   // Back-to-back sends (several frames per mic chunk, DTMF end packets)
   // are queued instead of lost; see [UdpSendQueue].
@@ -398,9 +433,16 @@ class MediaSession {
       server: (address: _remoteAddr!, port: remote.port),
       send: (d, a, p) => _rtpOut?.send(d, a, p),
       pinnedCertSha256: pin,
+      clientCertificate: _roqCert,
     );
     roq
-      ..onPacket = ((_, p) => _onRoqPacket(p))
+      ..onPacket = ((flow, p) {
+        if (flow == 0) {
+          _onRoqPacket(p);
+        } else {
+          _roqFlows[flow]?.call(p);
+        }
+      })
       ..onConnected = () {
         _packetTap?.call(
           RtpFlow.rtpOut,

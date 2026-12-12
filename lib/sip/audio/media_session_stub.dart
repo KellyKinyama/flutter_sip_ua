@@ -3,6 +3,8 @@
 /// forget to gate media setup behind a platform check fail loudly.
 library;
 
+import 'dart:typed_data';
+
 import '../srtp/srtp.dart';
 import 'audio_sink.dart';
 import 'rtp_types.dart';
@@ -43,6 +45,16 @@ class MediaSession {
   Future<void> retarget(RtpEndpoint remote) async {}
 
   Future<void> rebindNetwork() async {}
+
+  String get roqLocalFingerprint => '';
+
+  ({int? sendRateBps, Duration? rtt, int dropped})? get roqStats => null;
+
+  bool Function(Uint8List packet) attachRoqFlow(
+    int flowId,
+    void Function(Uint8List packet) onPacket,
+  ) =>
+      (_) => false;
 
   bool get roqConnected => false;
 

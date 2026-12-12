@@ -1,5 +1,6 @@
 import 'package:flutter_sip_ua/sip/audio/media_session.dart';
 import 'package:flutter_sip_ua/sip/sdp.dart';
+import 'package:flutter_sip_ua/sip/video/video_types.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -294,6 +295,40 @@ a=recvonly
       expect(sdp, contains('m=audio 9 QUIC/RTP/AVP 8\r\n'));
       expect(sdp, contains('a=setup:active\r\n'));
       expect(sdp, isNot(contains('a=rtcp:')));
+    });
+
+    test('our offer names the certificate we will present', () {
+      final sdp = buildG711Offer(
+        username: '6001',
+        localHost: '10.0.0.5',
+        localPort: 40000,
+        roq: true,
+        roqFingerprint: fp,
+      );
+      expect(sdp, contains('a=fingerprint:$fp\r\n'));
+    });
+
+    test('video rides the audio connection as flow 1', () {
+      final sdp = buildAvOffer(
+        username: '6001',
+        localHost: '10.0.0.5',
+        audioPort: 40000,
+        videoPort: 40002,
+        roq: true,
+        roqFingerprint: fp,
+      );
+      expect(sdp, contains('m=audio 9 QUIC/RTP/AVP'));
+      expect(sdp, contains('m=video 9 QUIC/RTP/AVP 96\r\n'));
+      expect(sdp, contains('a=connection:new\r\n'));
+      expect(sdp, contains('a=connection:existing\r\n'));
+      final video = parseSdp(
+        sdp
+            .replaceAll('m=audio 9 ', 'm=audio 20000 ')
+            .replaceAll('m=video 9 ', 'm=video 20000 '),
+      ).video!;
+      final to = VideoEndpoint.fromSdp(video);
+      expect(to.roq, isTrue);
+      expect(to.roqFlow, 1);
     });
 
     test('plain RTP endpoints are not RoQ', () {

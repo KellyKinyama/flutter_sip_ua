@@ -321,6 +321,15 @@ class SipUserAgent {
     }
   }
 
+  /// RoQ video rides the call's audio connection, as its own flow.
+  void _roqVideo(MediaSession media, VideoSession video, VideoEndpoint to) {
+    if (!to.roq) return;
+    video.useRoq(
+      media.attachRoqFlow(to.roqFlow, video.receiveRoq),
+      sendRate: () => media.roqStats?.sendRateBps,
+    );
+  }
+
   /// Offer RTP over QUIC: the account wants it and signalling is QUIC.
   bool _roqFor(SipAccount acc) =>
       acc.rtpOverQuic && _transport?.protocol == 'QUIC';
@@ -398,8 +407,9 @@ class SipUserAgent {
     }
 
     final sdpSid = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    // RTP over QUIC is audio only; QUIC encrypts it (no SDES keys).
-    final roq = video == null && _roqFor(acc);
+    // RTP over QUIC (audio, and video on the same connection); QUIC
+    // encrypts it (no SDES keys).
+    final roq = _roqFor(acc);
     final offeredCrypto = roq ? const <SdpCrypto>[] : _newOfferCrypto(acc);
     final secure = !roq && acc.srtp == SrtpMode.required;
     final body = video == null
@@ -413,6 +423,7 @@ class SipUserAgent {
             crypto: offeredCrypto,
             secure: secure,
             roq: roq,
+            roqFingerprint: media.roqLocalFingerprint,
           )
         : buildAvOffer(
             username: acc.username,
@@ -424,6 +435,8 @@ class SipUserAgent {
             sessionVersion: sdpSid,
             audioCrypto: offeredCrypto,
             audioSecure: secure,
+            roq: roq,
+            roqFingerprint: media.roqLocalFingerprint,
           );
 
     final extra = <String, String>{
@@ -475,6 +488,11 @@ class SipUserAgent {
     _send(invite);
     return ctx.call;
   }
+
+  /// The video of [callId], once negotiated: push camera frames to it
+  /// ([VideoSession.pushFrame], [VideoSession.pushEncoded]) and read the
+  /// peer's ([VideoSession.incomingFrames]). `null` for audio-only calls.
+  VideoSession? videoSessionOf(String callId) => _calls[callId]?.video;
 
   /// Toggle whether mic input is dropped on the wire for [callId]. Returns
   /// the new muted state, or `null` if the call isn't active.
@@ -855,6 +873,7 @@ class SipUserAgent {
                       : _newOfferCrypto(acc),
                   secure: !_roqFor(acc) && acc.srtp == SrtpMode.required,
                   roq: _roqFor(acc),
+                  roqFingerprint: media.roqLocalFingerprint,
                 )
               : buildG711Answer(
                   username: acc.username,
@@ -865,6 +884,7 @@ class SipUserAgent {
                   sessionId: ctx.sdpSessionId,
                   sessionVersion: ctx.bumpSdpVersion(),
                   crypto: ctx.localCrypto,
+                  roqFingerprint: media.roqLocalFingerprint,
                 ))
         : buildAvOffer(
             username: acc.username,
@@ -882,6 +902,8 @@ class SipUserAgent {
             sessionVersion: ctx.bumpSdpVersion(),
             audioCrypto: [?ctx.localCrypto],
             audioSecure: ctx.audioProfile == sdpProfileSrtp,
+            roq: isRoqProfile(ctx.audioProfile),
+            roqFingerprint: media.roqLocalFingerprint,
           );
 
     // An INVITE without an offer (late offer, e.g. click-to-dial through a
@@ -926,6 +948,7 @@ class SipUserAgent {
       }
     }
     if (video != null && remoteVideo != null) {
+      _roqVideo(media, video, VideoEndpoint.fromSdp(remoteVideo));
       try {
         await video.start(VideoEndpoint.fromSdp(remoteVideo));
       } catch (e) {
@@ -1108,6 +1131,9 @@ class SipUserAgent {
           }
           final video = ctx.video;
           if (video != null && remoteVideo != null) {
+            if (media != null) {
+              _roqVideo(media, video, VideoEndpoint.fromSdp(remoteVideo));
+            }
             video.start(VideoEndpoint.fromSdp(remoteVideo)).catchError((e) {
               _log('video: failed to start: $e');
             });
@@ -1987,6 +2013,30 @@ class SipUserAgent {
     final media = ctx.media;
     final port = media?.localPort ?? 0;
     final rtcp = media?.localRtcpPort;
+    final crypto = switch (ctx.localCrypto) {
+      final local? => [local],
+      null => ctx.offeredCrypto,
+    };
+    final video = ctx.video;
+    if (video != null) {
+      // A video call's re-offers (auth and 422 retries, hold) keep its
+      // video stream.
+      return buildAvOffer(
+        username: acc.username,
+        localHost: _mediaLocalHost(),
+        audioPort: port,
+        videoPort: video.localPort,
+        audioRtcpPort: rtcp,
+        videoRtcpPort: video.localRtcpPort,
+        direction: ctx.held ? SdpDirection.sendonly : SdpDirection.sendrecv,
+        sessionId: ctx.sdpSessionId,
+        sessionVersion: ctx.bumpSdpVersion(),
+        audioCrypto: crypto,
+        audioSecure: ctx.audioProfile == sdpProfileSrtp,
+        roq: isRoqProfile(ctx.audioProfile),
+        roqFingerprint: media?.roqLocalFingerprint,
+      );
+    }
     return buildG711Offer(
       username: acc.username,
       localHost: _mediaLocalHost(),
@@ -2003,6 +2053,7 @@ class SipUserAgent {
       },
       secure: ctx.audioProfile == sdpProfileSrtp,
       roq: isRoqProfile(ctx.audioProfile),
+      roqFingerprint: media?.roqLocalFingerprint,
     );
   }
 
@@ -2067,6 +2118,7 @@ class SipUserAgent {
       crypto: newOffer == null
           ? ctx.localCrypto
           : _reofferCrypto(ctx, newOffer),
+      roqFingerprint: media?.roqLocalFingerprint,
     );
   }
 

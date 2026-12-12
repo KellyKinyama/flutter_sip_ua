@@ -66,6 +66,11 @@ inherited from JsSIP. `flutter_sip_ua` ships:
   PBX's media port (its certificate pinned by the SDP fingerprint), which
   survives network changes like the signalling does. On by default with
   `transport=quic` (`SipAccount.rtpOverQuic`); a 488 falls back to RTP.
+  Video rides the same connection (its own flow); the phone proves it is
+  the party the PBX expects with a certificate named in its SDP
+  (`a=fingerprint`, mutual TLS); a `RateAdaptiveEncoder` follows the
+  connection's congestion-controlled rate. `videoSessionOf(callId)` gives
+  a call's video.
 - **RTP-over-QUIC datagrams** via `pure_dart_quic` — multiplexed,
   congestion-controlled, NAT/firewall-friendly.
 - A pluggable transport interface so **TCP**, **TLS**, **SCTP**, or

@@ -71,6 +71,57 @@ class VideoSession {
   bool _symmetricLocked = false;
   int _rtpTimestamp = 0;
 
+  /// Sends on the call's RTP over QUIC connection instead of the sockets
+  /// ([useRoq]).
+  bool Function(Uint8List packet)? _roqSend;
+
+  Timer? _rateTimer;
+
+  /// The bitrate last given to a [RateAdaptiveEncoder] (rate adaptation
+  /// on RoQ), if any.
+  int? get targetBitrate => _targetBitrate;
+  int? _targetBitrate;
+
+  /// Bits per second left for the call's audio and overhead when sizing
+  /// the video from the connection's rate.
+  static const audioReserveBps = 100000;
+
+  /// Never ask the encoder for less than this.
+  static const minVideoBps = 50000;
+
+  /// Carry this video over the call's RTP over QUIC connection: [send]
+  /// sends a packet on its flow; feed what arrives on the flow to
+  /// [receiveRoq]. With [sendRate] (the connection's congestion-controlled
+  /// rate, bits per second) a [RateAdaptiveEncoder] is steered to it once
+  /// a second: 80% of it, less [audioReserveBps].
+  void useRoq(
+    bool Function(Uint8List packet) send, {
+    int? Function()? sendRate,
+    Duration adaptEvery = const Duration(seconds: 1),
+  }) {
+    _roqSend = send;
+    _rateTimer?.cancel();
+    final encoder = _encoder;
+    if (sendRate == null || encoder is! RateAdaptiveEncoder) return;
+    _rateTimer = Timer.periodic(adaptEvery, (_) {
+      final rate = sendRate();
+      if (rate == null) return;
+      final target = max(minVideoBps, rate * 8 ~/ 10 - audioReserveBps);
+      if (target == _targetBitrate) return;
+      _targetBitrate = target;
+      (encoder as RateAdaptiveEncoder).targetBitrate = target;
+    });
+  }
+
+  /// An RTP or RTCP packet from the RoQ flow.
+  void receiveRoq(Uint8List packet) {
+    if (packet.length >= 8 && packet[1] >= 192 && packet[1] <= 223) {
+      _onRtcp(packet);
+    } else {
+      _onRtp(packet, null, 0);
+    }
+  }
+
   final Vp8Depacketizer _depack = Vp8Depacketizer();
   final RtpStats stats = RtpStats();
 
@@ -168,6 +219,8 @@ class VideoSession {
   Future<void> stop() async {
     _rtcpTimer?.cancel();
     _rtcpTimer = null;
+    _rateTimer?.cancel();
+    _rateTimer = null;
     try {
       _sendRtcpBye();
     } catch (_) {}
@@ -236,7 +289,12 @@ class VideoSession {
         _rtpTimestamp & 0xFFFFFFFF,
         marker: f.marker,
       );
-      _rtpOut!.send(pkt, addr, remote.port);
+      final roq = _roqSend;
+      if (roq != null) {
+        roq(pkt);
+      } else {
+        _rtpOut!.send(pkt, addr, remote.port);
+      }
       stats.onSent(f.payload.length, _rtpTimestamp & 0xFFFFFFFF);
     }
   }
@@ -255,11 +313,16 @@ class VideoSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
-    final pkt = parseRtp(dg.data);
-    if (pkt == null) return;
+    _onRtp(dg.data, dg.address, dg.port);
+  }
 
-    if (!_symmetricLocked) {
-      _remoteAddr = dg.address;
+  void _onRtp(Uint8List data, InternetAddress? from, int fromPort) {
+    final pkt = parseRtp(data);
+    if (pkt == null) return;
+    final dg = (address: from, port: fromPort);
+
+    if (!_symmetricLocked && from != null) {
+      _remoteAddr = from;
       final r = _remote;
       if (r != null && dg.port != r.port) {
         _remote = VideoEndpoint(
@@ -270,7 +333,7 @@ class VideoSession {
           rtcpPort: r.rtcpPort,
         );
       }
-      _remoteRtcpAddr = dg.address;
+      _remoteRtcpAddr = from;
       _symmetricLocked = true;
     }
 
@@ -309,7 +372,11 @@ class VideoSession {
     if (s == null) return;
     final dg = s.receive();
     if (dg == null) return;
-    final packets = parseRtcp(dg.data);
+    _onRtcp(dg.data);
+  }
+
+  void _onRtcp(Uint8List data) {
+    final packets = parseRtcp(data);
     for (final p in packets) {
       if (p is RtcpSr) {
         final mid = ntpMiddle32(p.report.ntpSeconds, p.report.ntpFraction);
@@ -373,6 +440,11 @@ class VideoSession {
     final compound = Uint8List(head.length + sdes.length)
       ..setRange(0, head.length, head)
       ..setRange(head.length, head.length + sdes.length, sdes);
+    final roq = _roqSend;
+    if (roq != null) {
+      roq(compound);
+      return;
+    }
     _rtcpOut!.send(compound, addr, _remoteRtcpPort);
   }
 
@@ -383,6 +455,11 @@ class VideoSession {
     if (rtcp == null || addr == null || state == null) return;
     if (_remoteRtcpPort == 0) return;
     final bye = GoodBye(sources: [state.ssrc]).toBytes();
+    final roq = _roqSend;
+    if (roq != null) {
+      roq(bye);
+      return;
+    }
     _rtcpOut!.send(bye, addr, _remoteRtcpPort);
   }
 }

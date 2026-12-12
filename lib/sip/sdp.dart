@@ -25,9 +25,16 @@ const String sdpProfileRoq = 'QUIC/RTP/AVP';
 /// The `m=` profile is RTP over QUIC.
 bool isRoqProfile(String profile) => profile.startsWith('QUIC/RTP/');
 
-/// What a RoQ `m=audio` of ours says: we connect (RFC 4145 `setup`), on
-/// a new connection, RTCP muxed.
-const _roqLines = ['a=setup:active', 'a=connection:new', 'a=rtcp-mux'];
+/// What a RoQ `m=` of ours says: we connect (RFC 4145 `setup`), on a new
+/// connection (the first stream) or the same one ([existing]: video), RTCP
+/// muxed, and the certificate we present ([fingerprint], RFC 8122), which
+/// the PBX pins.
+List<String> _roqLines(String? fingerprint, {bool existing = false}) => [
+  'a=setup:active',
+  existing ? 'a=connection:existing' : 'a=connection:new',
+  'a=rtcp-mux',
+  if (fingerprint != null) 'a=fingerprint:$fingerprint',
+];
 
 /// One SDES `a=crypto` attribute (RFC 4568): tag, suite and inline key.
 class SdpCrypto {
@@ -153,6 +160,7 @@ String buildG711Offer({
   List<SdpCrypto> crypto = const [],
   bool secure = false,
   bool roq = false,
+  String? roqFingerprint,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -183,7 +191,7 @@ String buildG711Offer({
       'a=fmtp:$telephoneEventPt $telephoneEventRange',
     ],
     if (roq)
-      ..._roqLines
+      ..._roqLines(roqFingerprint)
     else ...[
       if (rtcpPort != null) 'a=rtcp:$rtcpPort',
       for (final c in crypto) c.attribute,
@@ -213,6 +221,7 @@ String buildG711Answer({
   int? sessionId,
   int? sessionVersion,
   SdpCrypto? crypto,
+  String? roqFingerprint,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -236,7 +245,7 @@ String buildG711Answer({
       'a=fmtp:$dtmfPt $dtmfRange',
     ],
     if (roq)
-      ..._roqLines
+      ..._roqLines(roqFingerprint)
     else ...[
       if (rtcpPort != null) 'a=rtcp:$rtcpPort',
       ?crypto?.attribute,
@@ -427,10 +436,18 @@ class SdpVideo {
     required this.codec,
     this.rtcpPort,
     this.direction = SdpDirection.sendrecv,
+    this.profile = sdpProfileRtp,
+    this.index = 1,
   });
 
   final String host;
   final int port;
+
+  /// Transport profile from `m=video`.
+  final String profile;
+
+  /// Position of the `m=video` line: its RoQ flow identifier.
+  final int index;
 
   /// Dynamic RTP payload type (96..127) negotiated for this codec.
   final int payloadType;
@@ -469,6 +486,8 @@ String buildAvOffer({
   int? sessionVersion,
   List<SdpCrypto> audioCrypto = const [],
   bool audioSecure = false,
+  bool roq = false,
+  String? roqFingerprint,
 }) {
   final sid = sessionId ?? DateTime.now().millisecondsSinceEpoch ~/ 1000;
   final ver = sessionVersion ?? sid;
@@ -485,21 +504,35 @@ String buildAvOffer({
     's=flutter_sip_ua',
     'c=IN IP4 $localHost',
     't=0 0',
-    'm=audio $audioPort ${audioSecure ? sdpProfileSrtp : sdpProfileRtp} '
+    'm=audio ${roq ? 9 : audioPort} '
+        '${roq
+            ? sdpProfileRoq
+            : audioSecure
+            ? sdpProfileSrtp
+            : sdpProfileRtp} '
         '${audioPtNumbers.join(' ')}',
     for (final v in audioPts) 'a=rtpmap:${v.payloadType} ${v.rtpmap}/8000',
     if (telephoneEventPt != null) ...[
       'a=rtpmap:$telephoneEventPt telephone-event/8000',
       'a=fmtp:$telephoneEventPt $telephoneEventRange',
     ],
-    if (audioRtcpPort != null) 'a=rtcp:$audioRtcpPort',
-    for (final c in audioCrypto) c.attribute,
+    if (roq)
+      ..._roqLines(roqFingerprint)
+    else ...[
+      if (audioRtcpPort != null) 'a=rtcp:$audioRtcpPort',
+      for (final c in audioCrypto) c.attribute,
+    ],
     'a=ptime:20',
     'a=${_directionToken(direction)}',
     if (videoPort != null) ...[
-      'm=video $videoPort RTP/AVP $videoPayloadType',
+      // RoQ video rides the audio's connection, as flow 1.
+      'm=video ${roq ? 9 : videoPort} ${roq ? sdpProfileRoq : sdpProfileRtp} '
+          '$videoPayloadType',
       'a=rtpmap:$videoPayloadType ${videoCodec.rtpmap}/${videoCodec.clockRate}',
-      if (videoRtcpPort != null) 'a=rtcp:$videoRtcpPort',
+      if (roq)
+        ..._roqLines(roqFingerprint, existing: true)
+      else if (videoRtcpPort != null)
+        'a=rtcp:$videoRtcpPort',
       'a=${_directionToken(direction)}',
     ],
   ];
@@ -524,6 +557,8 @@ SdpVideo? _parseSdpVideo(String sdp) {
   SdpDirection? direction;
   final ptInMedia = <int>[];
   final rtpmapNames = <int, String>{};
+  var mIndex = -1;
+  var videoIndex = 1;
 
   var inVideo = false;
   for (final raw in sdp.split('\n')) {
@@ -532,8 +567,10 @@ SdpVideo? _parseSdpVideo(String sdp) {
     if (line.startsWith('c=') && !inVideo && sessionConn == null) {
       sessionConn = line;
     } else if (line.startsWith('m=')) {
-      inVideo = line.startsWith('m=video');
+      mIndex++;
+      inVideo = line.startsWith('m=video') && mLine == null;
       if (inVideo) {
+        videoIndex = mIndex;
         mLine = line;
         final parts = line.split(RegExp(r'\s+'));
         for (var i = 3; i < parts.length; i++) {
@@ -613,5 +650,7 @@ SdpVideo? _parseSdpVideo(String sdp) {
     codec: chosenCodec,
     rtcpPort: rtcpPort,
     direction: direction ?? SdpDirection.sendrecv,
+    profile: mParts[2],
+    index: videoIndex,
   );
 }
