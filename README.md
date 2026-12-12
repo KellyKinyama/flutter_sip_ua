@@ -12,7 +12,8 @@ with a Riverpod-driven state layer and a modular widget tree.
   digest auth, SDP, RTP/RTCP helpers.
 - Pure-Dart media path — G.711 codec, RTP packetizer, jitter buffer. No
   `flutter_webrtc`, no libwebrtc binary.
-- Multiple transports out of the box: **WS/WSS**, **UDP**, and optional
+- Multiple transports out of the box: **WS/WSS**, **UDP**, **TCP/TLS**,
+  **SIP over QUIC** (calls survive network changes), and optional
   **RTP-over-QUIC datagrams** (`pure_dart_quic`).
 - Riverpod-based state management (`lib/providers/sip_providers.dart`).
 - Browser-Phone-style UI:
@@ -40,7 +41,7 @@ native dependency.
 | Binary footprint | Tens of MB of native libs per ABI/platform | Kilobytes |
 | Native toolchain | NDK / CocoaPods / MSVC / depot_tools | None |
 | Web support | Browser's WebRTC (different impl) | Same Dart code |
-| Transports | WS / WSS only | WS / WSS / UDP / QUIC datagrams (TCP/TLS/SCTP pluggable) |
+| Transports | WS / WSS only | WS / WSS / UDP / TCP / TLS / SIP over QUIC, QUIC datagrams |
 | Memory safety | C++ attack surface | Dart, memory-safe |
 | Debuggability | RTC_LOG + Chromium source | Set a breakpoint |
 
@@ -52,6 +53,14 @@ inherited from JsSIP. `flutter_sip_ua` ships:
 - **WS / WSS** via `web_socket_channel` (works on `dart:io` and web).
 - **UDP** via `RawDatagramSocket` (`lib/sip/transport_udp_io.dart`) — talk
   directly to Asterisk / FreeSWITCH / Kamailio on `:5060` with no WS gateway.
+- **SIP over QUIC** via [`dart_quiche`](https://github.com/KellyKinyama/dart-quiche)
+  (`lib/sip/transport_quic_io.dart`): `sip:host;transport=quic` (UDP 443,
+  ALPN `sip`, as dart-pbx serves it). One QUIC stream per transaction, the
+  server's certificate checked against the OS roots, and **connection
+  migration**: moving between Wi-Fi and mobile data keeps the connection,
+  the registration and calls. The transport rebinds by itself when the
+  device's addresses change; apps with a connectivity listener can call
+  `SipUserAgent.networkChanged()`.
 - **RTP-over-QUIC datagrams** via `pure_dart_quic` — multiplexed,
   congestion-controlled, NAT/firewall-friendly.
 - A pluggable transport interface so **TCP**, **TLS**, **SCTP**, or
@@ -60,7 +69,7 @@ inherited from JsSIP. `flutter_sip_ua` ships:
 ### Current state vs. roadmap
 
 Today: G.711 audio, RTP/RTCP, jitter buffer, SIP REGISTER / INVITE / MESSAGE,
-RFC 2617 digest, WS/WSS/UDP, optional QUIC datagrams.
+RFC 2617 digest, WS/WSS/UDP/TCP/TLS, SIP over QUIC, optional QUIC datagrams.
 
 Planned (pure-Dart parity with `dart-webrtc`): ICE / STUN / TURN, DTLS-SRTP,
 Opus, video codecs (VP8 / H.264), data channels, AEC / AGC.

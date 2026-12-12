@@ -283,6 +283,17 @@ class SipUserAgent {
     _register(expires: _registrationExpires);
   }
 
+  /// Tell the agent the device's network changed (e.g. from a
+  /// connectivity listener: Wi-Fi to mobile data). Over QUIC the
+  /// connection moves to the new network and calls carry on; other
+  /// transports detect the change themselves when they break.
+  Future<void> networkChanged() async {
+    final tx = _transport;
+    if (tx is NetworkAwareTransport) {
+      await (tx as NetworkAwareTransport).rebind();
+    }
+  }
+
   Future<void> stop() async {
     _registerTimer?.cancel();
     _registerTimer = null;

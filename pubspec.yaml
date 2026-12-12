@@ -51,6 +51,11 @@ dependencies:
   # Optional native-only RTP-over-QUIC side channel (WebTransport
   # DATAGRAMs). Imported conditionally so web builds aren't affected.
   pure_dart_quic: ^1.0.2
+  # SIP over QUIC (transport=quic): the pure-Dart QUIC stack dart-pbx uses.
+  dart_quiche:
+    git:
+      url: https://github.com/KellyKinyama/dart-quiche.git
+      ref: a6c836254295e6c6ca15759536cdb36e93dc7378
   pointycastle: ^4.0.0          # AES for SRTP (AES_CM_128_HMAC_SHA1_*)
 
 dev_dependencies:

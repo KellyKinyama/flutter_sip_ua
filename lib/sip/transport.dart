@@ -8,6 +8,9 @@
 ///    Native only (`dart:io`); throws on web.
 ///  * `SipTcpTransport` — RFC 3261 §18 TCP stream, Content-Length framed.
 ///    Native only; `useTls: true` for SIPS / transport=tls.
+///  * `SipQuicTransport` — SIP over QUIC (dart-pbx's mapping, UDP 443,
+///    ALPN `sip`): one stream per transaction, and a connection that
+///    survives network changes. Native only; transport=quic.
 ///
 /// All expose the same [SipTransport] surface so the user agent doesn't
 /// care which one it talks over.
@@ -29,7 +32,18 @@ import 'transport_tcp_stub.dart'
     if (dart.library.io) 'transport_tcp_io.dart'
     as tcp;
 
+import 'transport_quic_stub.dart'
+    if (dart.library.io) 'transport_quic_io.dart'
+    as quic;
+
 enum TransportState { disconnected, connecting, connected }
+
+/// A transport that can move to a new network without dropping its
+/// connection (SIP over QUIC).
+abstract interface class NetworkAwareTransport {
+  /// Moves the connection to the device's current network.
+  Future<void> rebind();
+}
 
 abstract class SipTransport {
   Stream<TransportState> get state;
@@ -59,6 +73,8 @@ abstract class SipTransport {
   ///   * sips:host:port                    → TLS/TCP (native only)
   ///   * sip:host:port;transport=tls       → TLS/TCP (native only)
   ///   * sip:host:port;transport=tcp       → plain TCP (native only)
+  ///   * sip(s):host:port;transport=quic   → QUIC, port 443 by default
+  ///                                         (native only)
   ///   * sip:host:port  (default / ;transport=udp) → UDP (native only)
   static SipTransport forUri(Uri serverUri) {
     final scheme = serverUri.scheme.toLowerCase();
@@ -67,11 +83,22 @@ abstract class SipTransport {
       return SipWebSocketTransport(uri: serverUri);
     }
 
+    if ((scheme == 'sip' || scheme == 'sips' || scheme.isEmpty) &&
+        _sipTransportParam(serverUri) == 'quic') {
+      return quic.createQuicTransport(
+        remoteHost: _sipHost(serverUri),
+        remotePort: _sipPort(serverUri, 443),
+      );
+    }
+
     if (scheme == 'sips') {
       final host = _sipHost(serverUri);
       final port = _sipPort(serverUri, 5061);
       return tcp.createTcpTransport(
-          remoteHost: host, remotePort: port, useTls: true);
+        remoteHost: host,
+        remotePort: port,
+        useTls: true,
+      );
     }
 
     if (scheme == 'sip' || scheme.isEmpty) {
@@ -80,12 +107,18 @@ abstract class SipTransport {
       if (transport == 'tls') {
         final port = _sipPort(serverUri, 5061);
         return tcp.createTcpTransport(
-            remoteHost: host, remotePort: port, useTls: true);
+          remoteHost: host,
+          remotePort: port,
+          useTls: true,
+        );
       }
       if (transport == 'tcp') {
         final port = _sipPort(serverUri, 5060);
         return tcp.createTcpTransport(
-            remoteHost: host, remotePort: port, useTls: false);
+          remoteHost: host,
+          remotePort: port,
+          useTls: false,
+        );
       }
       final port = _sipPort(serverUri, 5060);
       return udp.createUdpTransport(remoteHost: host, remotePort: port);
@@ -118,8 +151,7 @@ abstract class SipTransport {
     final parts = uri.path.split(';');
     for (final part in parts.skip(1)) {
       final kv = part.split('=');
-      if (kv.length == 2 &&
-          kv[0].trim().toLowerCase() == 'transport') {
+      if (kv.length == 2 && kv[0].trim().toLowerCase() == 'transport') {
         return kv[1].trim().toLowerCase();
       }
     }
