@@ -562,6 +562,12 @@ class MediaSession {
 
   void _emitFrame(Int16List pcm) {
     if (muted) return;
+    if (_dtmfActive) {
+      // No audio while an event plays (RFC 4733 §2.5.1.1); its clock runs
+      // on, so the next frame follows the event's end.
+      _rtpTimestamp = (_rtpTimestamp + _g711FrameSamples) & 0xFFFFFFFF;
+      return;
+    }
     final payload = _codec == G711Variant.pcmu
         ? G711.encodeUlaw(pcm)
         : G711.encodeAlaw(pcm);
@@ -889,13 +895,34 @@ class MediaSession {
     if (pt == null) return;
 
     final event = _dtmfEvent(digit);
+    if (_dtmfActive) return; // one event at a time
     final totalSamples = (duration.inMilliseconds * _g711ClockRate ~/ 1000)
         .clamp(_dtmfTickSamples, 0xFFFF);
     final ticks = totalSamples ~/ _dtmfTickSamples;
     if (ticks <= 0) return;
 
-    // Pre-allocate a separate sender state for DTMF so its sequence numbers
-    // share the audio SSRC but we don't disturb audio packetisation.
+    // The event's packets take the audio's next sequence numbers (one
+    // sequence space, RFC 4733 §2.5); audio pauses meanwhile, so the two
+    // never reuse a number.
+    _dtmfActive = true;
+    try {
+      await _sendDtmfEvent(state, addr, remote.port, pt, event, ticks, volume);
+    } finally {
+      _dtmfActive = false;
+    }
+  }
+
+  bool _dtmfActive = false;
+
+  Future<void> _sendDtmfEvent(
+    RtpState state,
+    InternetAddress addr,
+    int port,
+    int pt,
+    int event,
+    int ticks,
+    int volume,
+  ) async {
     final dtmfState = RtpState(
       ssrc: state.ssrc,
       payloadType: pt,
@@ -913,7 +940,8 @@ class MediaSession {
         durationSamples: samples,
       );
       final pkt = makeRtpPacket(dtmfState, payload, startTs, marker: marker);
-      _sendRtp(pkt, addr, remote.port);
+      _sendRtp(pkt, addr, port);
+      state.seq = dtmfState.seq;
       // The payload type doesn't carry octet-counted audio, so don't
       // advance the audio RTP timestamp here.
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -928,14 +956,9 @@ class MediaSession {
     );
     for (var i = 0; i < 3; i++) {
       final pkt = makeRtpPacket(dtmfState, endPayload, startTs);
-      _sendRtp(pkt, addr, remote.port);
+      _sendRtp(pkt, addr, port);
     }
-
-    // Sync the audio sequence forward past the DTMF packets.
     state.seq = dtmfState.seq;
-    // Advance audio timestamp by the DTMF duration so the next voice frame
-    // lines up on the receiver's playout buffer.
-    _rtpTimestamp = (_rtpTimestamp + ticks * _dtmfTickSamples) & 0xFFFFFFFF;
   }
 
   // ---------------------------------------------------------------------------
