@@ -133,8 +133,8 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "497e6ef1d3fec5adf02c712653717e5bdd156723"
-      resolved-ref: "497e6ef1d3fec5adf02c712653717e5bdd156723"
+      ref: ae7cd873e053ce82d267e0c74741cc2a1e5bfe59
+      resolved-ref: ae7cd873e053ce82d267e0c74741cc2a1e5bfe59
       url: "https://github.com/KellyKinyama/dart-quiche.git"
     source: git
     version: "0.1.0-dev.3"
