@@ -55,7 +55,7 @@ dependencies:
   dart_quiche:
     git:
       url: https://github.com/KellyKinyama/dart-quiche.git
-      ref: ae7cd873e053ce82d267e0c74741cc2a1e5bfe59
+      ref: d82b175dfbf385dc6778e3bc3619ba0378fdaf77
   pointycastle: ^4.0.0          # AES for SRTP (AES_CM_128_HMAC_SHA1_*)
   web: ^1.1.1   # the web build's WebRTC media (lib/sip/webrtc)
 
